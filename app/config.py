@@ -26,6 +26,7 @@ _DEFAULT_BASE_URL = (
     os.getenv("PUBLIC_BASE_URL")
     or os.getenv("RENDER_EXTERNAL_URL")
     or (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else "")
+    or (f"https://{os.getenv('SPACE_HOST')}" if os.getenv("SPACE_HOST") else "")
     or "http://localhost:8000"
 ).rstrip("/")
 OAUTH_REDIRECT_URI = os.getenv("OAUTH_REDIRECT_URI", f"{_DEFAULT_BASE_URL}/auth/callback")
