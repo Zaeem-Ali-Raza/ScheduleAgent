@@ -1,7 +1,7 @@
 import hashlib
 import json
 from datetime import datetime, timedelta
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 
 from app.config import encrypt_pii

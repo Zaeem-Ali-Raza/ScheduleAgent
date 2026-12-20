@@ -146,6 +146,11 @@ def service_worker():
     )
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return FileResponse(path=str(STATIC_DIR / "icons" / "icon-192.png"), media_type="image/png")
+
+
 # Health check
 @app.get("/health")
 def health():
