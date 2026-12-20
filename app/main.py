@@ -20,17 +20,20 @@ ensure_sqlite_migrations()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import os
     print("[SERVER STARTUP] ScheduleAgent initializing...")
-    try:
-        start_scheduler(default_interval_minutes=10)
-    except Exception as e:
-        print(f"[SCHEDULER NOTICE] {e}")
+    if os.getenv("VERCEL") != "1":
+        try:
+            start_scheduler(default_interval_minutes=10)
+        except Exception as e:
+            print(f"[SCHEDULER NOTICE] {e}")
     yield
     print("[SERVER SHUTDOWN] ScheduleAgent cleaning up...")
-    try:
-        shutdown_scheduler()
-    except Exception:
-        pass
+    if os.getenv("VERCEL") != "1":
+        try:
+            shutdown_scheduler()
+        except Exception:
+            pass
 
 app = FastAPI(
     title="ScheduleAgent — AI Email-to-Calendar Assistant",

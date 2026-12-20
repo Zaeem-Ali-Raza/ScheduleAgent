@@ -15,18 +15,32 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("true", "1", "yes")
 
 # Database & file storage
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'assistant.db'}")
-UPLOAD_DIR = BASE_DIR / "uploads"
+IS_VERCEL = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
+_RAW_DB_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or os.getenv("POSTGRES_PRISMA_URL")
+    or ""
+).strip()
+if _RAW_DB_URL.startswith("postgres://"):
+    _RAW_DB_URL = _RAW_DB_URL.replace("postgres://", "postgresql://", 1)
+
+DATABASE_URL = _RAW_DB_URL or (
+    "sqlite:////tmp/assistant.db" if IS_VERCEL else f"sqlite:///{BASE_DIR / 'assistant.db'}"
+)
+UPLOAD_DIR = Path("/tmp/scheduleagent_uploads") if IS_VERCEL else (BASE_DIR / "uploads")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # Google OAuth Config (supports credentials.json file OR GOOGLE_CREDENTIALS_JSON env var for cloud hosts)
 CREDENTIALS_FILE = BASE_DIR / "credentials.json"
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "")
+_VERCEL_HOST = os.getenv("VERCEL_PROJECT_PRODUCTION_URL") or os.getenv("VERCEL_URL") or ""
 _DEFAULT_BASE_URL = (
     os.getenv("PUBLIC_BASE_URL")
     or os.getenv("RENDER_EXTERNAL_URL")
     or (f"https://{os.getenv('RAILWAY_PUBLIC_DOMAIN')}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else "")
     or (f"https://{os.getenv('SPACE_HOST')}" if os.getenv("SPACE_HOST") else "")
+    or (f"https://{_VERCEL_HOST}" if _VERCEL_HOST else "")
     or "http://localhost:8000"
 ).rstrip("/")
 OAUTH_REDIRECT_URI = os.getenv("OAUTH_REDIRECT_URI", f"{_DEFAULT_BASE_URL}/auth/callback")

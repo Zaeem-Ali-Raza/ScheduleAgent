@@ -17,3 +17,4 @@ pywebpush==2.5.0
 pytest==9.2.0
 python-dateutil==4.0.0
 cryptography==50.0.2
+psycopg2-binary==2.9.13
