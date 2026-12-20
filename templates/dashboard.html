@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="dashboard-header">
+    <div>
+        <h2>Welcome back, {{ user.name or 'User' }}! 👋</h2>
+        <p class="subtitle">AI Schedule Monitor, Conflict Resolver & Security Shield</p>
+    </div>
+    <div class="header-right">
+        <span class="last-sync-badge">Last Scan: <strong>{{ last_scan_time }}</strong></span>
+    </div>
+</div>
+
+{% if today_alerts %}
+<!-- In-App Today Reminder Panel -->
+<div class="card" style="margin-bottom: 1.25rem; border-left: 4px solid var(--warning); background: var(--warning-light);">
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+        <div>
+            <strong>🔔 Today's Reminders ({{ today_alerts|length }})</strong>
+            <div style="margin-top: 0.35rem; font-size: 0.9rem;">
+                {% for al in today_alerts %}
+                <div>• <strong>{{ al.title }}</strong> — ⏰ {{ (al.start_time|fmt12) if al.start_time else 'All Day' }} <span class="badge badge-{{ al.status }}">{{ al.status }}</span></div>
+                {% endfor %}
+            </div>
+        </div>
+        {% if pending_count > 0 %}
+        <a href="/inbox" class="btn btn-sm btn-primary">Review & Approve ({{ pending_count }})</a>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
+<!-- Key Metric Stat Cards -->
+<div class="grid-cols-4">
+    <div class="stat-card">
+        <div class="stat-icon" style="background-color: var(--warning-light); color: var(--warning);">📥</div>
+        <div>
+            <div class="stat-value">{{ pending_count }}</div>
+            <div class="stat-label">Pending Review</div>
+        </div>
+        <a href="/inbox" class="stat-link" title="Review events">➔</a>
+    </div>
+
+    <div class="stat-card">
+        <div class="stat-icon" style="background-color: var(--danger-light); color: var(--danger);">⚠️</div>
+        <div>
+            <div class="stat-value">{{ conflicts_count }}</div>
+            <div class="stat-label">CSP Clashes</div>
+        </div>
+        <a href="/conflicts-view" class="stat-link" title="View conflicts">➔</a>
+    </div>
+
+    <div class="stat-card">
+        <div class="stat-icon" style="background-color: var(--success-light); color: var(--success);">📅</div>
+        <div>
+            <div class="stat-value">{{ upcoming_count }}</div>
+            <div class="stat-label">Upcoming 7 Days</div>
+        </div>
+        <a href="/calendar-view" class="stat-link" title="Open calendar">➔</a>
+    </div>
+
+    <div class="stat-card">
+        <div class="stat-icon" style="background-color: var(--primary-light); color: var(--primary);">🤖</div>
+        <div>
+            <div class="stat-value">{{ user.settings.auto_add_threshold if user.settings else 0.85 }}</div>
+            <div class="stat-label">Auto-Add Confidence</div>
+        </div>
+        <a href="/settings-view" class="stat-link" title="Settings">➔</a>
+    </div>
+</div>
+
+<div class="dashboard-split">
+    <!-- Next Upcoming Deadlines & Commitments -->
+    <div class="card">
+        <div class="card-header">
+            <h3 class="card-title">📌 Upcoming Deadlines & Schedule Events</h3>
+            <a href="/events-view" class="btn btn-sm btn-outline">View All</a>
+        </div>
+        
+        {% if deadlines %}
+        <div class="timeline-list">
+            {% for item in deadlines %}
+            <div class="timeline-item">
+                <div class="timeline-badge badge-{{ item.event_type }}">
+                    {{ item.event_type }}
+                </div>
+                <div class="timeline-info">
+                    <h4>{{ item.title }}</h4>
+                    <p class="timeline-meta">
+                        🗓️ {{ item.date }} {% if item.start_time %}• ⏰ {{ item.start_time|fmt12 }}{% if item.end_time %} - {{ item.end_time|fmt12 }}{% endif %}{% endif %}
+                        {% if item.course %}• 🎓 {{ item.course }}{% endif %}
+                    </p>
+                </div>
+                <div class="timeline-status">
+                    <span class="badge badge-{{ item.status }}">{{ item.status }}</span>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="empty-state">
+            <span class="empty-icon">📭</span>
+            <p>No upcoming schedule events found. Click "Scan Inbox" to parse new emails!</p>
+        </div>
+        {% endif %}
+    </div>
+
+    <!-- Agent Status & Quick Tools -->
+    <div class="card">
+        <div class="card-header">
+            <h3 class="card-title">🤖 AI Agent Status & Controls</h3>
+            <a href="/logs-view" class="btn btn-sm btn-outline">View Traces</a>
+        </div>
+        
+        <div class="agent-status-panel">
+            <div class="status-row">
+                <span>Agent Status:</span>
+                <span class="status-active"><span class="dot"></span> Online & Listening</span>
+            </div>
+            <div class="status-row">
+                <span>Scan Interval:</span>
+                <strong>Every {{ user.settings.scan_interval_minutes or 10 }} minutes</strong>
+            </div>
+            <div class="status-row">
+                <span>Auto-Add to Calendar:</span>
+                <span>
+                    {% if user.settings and user.settings.auto_add_enabled %}
+                    <span class="badge badge-success">Enabled (≥ {{ user.settings.auto_add_threshold }})</span>
+                    {% else %}
+                    <span class="badge badge-medium">Disabled (User Approval Required)</span>
+                    {% endif %}
+                </span>
+            </div>
+            <div class="status-row">
+                <span>Timezone:</span>
+                <code>{{ user.settings.timezone or 'Asia/Karachi' }}</code>
+            </div>
+        </div>
+
+        <div class="quick-tools-panel">
+            <button class="btn btn-primary btn-block" onclick="triggerManualScan()">
+                🔄 Scan Gmail Inbox Now
+            </button>
+            <div style="height: 0.5rem;"></div>
+            <a href="/upload-view" class="btn btn-outline btn-block">
+                📄 Upload Document to Extract
+            </a>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,410 @@
+{% extends "base.html" %}
+{% block title %}Extract Schedule - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>📝 Extract Schedule</h1>
+    <p class="text-muted">Paste any WhatsApp/group message or upload a PDF, screenshot, or timetable image to extract events directly into your calendar.</p>
+  </div>
+</div>
+
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 1.25rem; align-items: start; margin-bottom: 1.5rem;">
+  <!-- BOX 1: Paste Group Message / Notice Text -->
+  <div class="card" id="paste-box-card">
+    <h2 style="margin-bottom: 0.35rem;">💬 Paste Group Message / Notice Text</h2>
+    <p class="text-muted" style="font-size: 0.88rem; margin-bottom: 1rem;">
+      Works with English, Roman Urdu, WhatsApp forwards, Classroom notices, quiz announcements, or class updates.
+    </p>
+
+    <div class="form-group" style="margin-bottom: 0.75rem;">
+      <label class="form-label" for="paste-subject">Subject / Group Label (Optional)</label>
+      <input type="text" id="paste-subject" class="form-control" placeholder="e.g., BSCS Group Notice / OS Quiz">
+    </div>
+
+    <div class="form-group" style="margin-bottom: 0.75rem;">
+      <label class="form-label" for="paste-text">Message Text</label>
+      <textarea id="paste-text" class="form-control" rows="6" placeholder="Paste message here... e.g.&#10;Assalam o Alaikum, kal Monday 11 AM Quiz 4 hoga Operating Systems ka Room 305 mein."></textarea>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem; font-size: 0.9rem;">
+      <label style="display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer;">
+        <input type="checkbox" id="paste-save-cal" checked>
+        <span>Save extracted events to Inbox / Calendar</span>
+      </label>
+      <label style="display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer;">
+        <input type="checkbox" id="paste-sync-google" checked>
+        <span>Sync directly to Google Calendar</span>
+      </label>
+    </div>
+
+    <button id="run-text-extract-btn" type="button" class="btn btn-primary" style="width: 100%;" onclick="extractFromText()">
+      🤖 Extract from Message
+    </button>
+  </div>
+
+  <!-- BOX 2: Upload Document / Timetable Image -->
+  <div class="card" id="upload-box-card">
+    <h2 style="margin-bottom: 0.35rem;">📄 Upload PDF / Timetable / Image</h2>
+    <p class="text-muted" style="font-size: 0.88rem; margin-bottom: 1rem;">
+      Upload PDFs, screenshots, photos, or handwritten notes. AI Vision + OCR automatically extract dates & times.
+    </p>
+
+    <div class="dropzone" id="dropzone" onclick="document.getElementById('file-input').click()" style="margin-bottom: 0.75rem;">
+      <div class="dropzone-icon">📁</div>
+      <div style="font-weight: 600;">Click to browse or drag & drop file here</div>
+      <div class="text-muted" style="font-size: 0.82rem; margin-top: 0.35rem;">PDF, PNG, JPG, JPEG, WEBP</div>
+      <input type="file" id="file-input" accept=".pdf,.png,.jpg,.jpeg,.webp" style="display: none;">
+    </div>
+
+    <div id="file-chosen-info" style="display: none; margin-bottom: 0.75rem; padding: 0.65rem 0.85rem; background: var(--bg-soft); border-radius: var(--radius-sm); border: 1px solid var(--border); font-size: 0.88rem;"></div>
+
+    <div class="form-group" style="margin-bottom: 0.75rem;">
+      <label class="form-label" for="upload-subject">Subject / Context Hint (Optional)</label>
+      <input type="text" id="upload-subject" class="form-control" placeholder="e.g., Final Datesheet / Lab Schedule">
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem; font-size: 0.9rem;">
+      <label style="display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer;">
+        <input type="checkbox" id="upload-save-cal" checked>
+        <span>Save extracted events to Inbox / Calendar</span>
+      </label>
+      <label style="display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer;">
+        <input type="checkbox" id="upload-sync-google" checked>
+        <span>Sync directly to Google Calendar</span>
+      </label>
+    </div>
+
+    <div style="display: flex; gap: 0.5rem;">
+      <button type="button" class="btn btn-outline" onclick="document.getElementById('file-input').click()">
+        📂 Browse File
+      </button>
+      <button id="run-extract-btn" type="button" class="btn btn-primary" style="flex: 1;" onclick="submitUploadTest()">
+        🤖 Extract from File
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Results Area -->
+<div id="upload-results-panel" style="display: none;">
+  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem;">
+    <h2 style="margin: 0;">✨ Extraction Results (<span id="results-count">0</span>)</h2>
+    <div id="results-summary-badges" style="display: flex; gap: 0.5rem; flex-wrap: wrap;"></div>
+  </div>
+  <div id="events-result-list" style="overflow-x: auto; padding-bottom: 0.5rem;"></div>
+
+  <div class="card" style="margin-top: 1.5rem;">
+    <h3>📄 Extracted Input / OCR Text Preview</h3>
+    <pre id="raw-ocr-preview" style="white-space: pre-wrap; font-size: 0.85rem; color: var(--text-muted); max-height: 260px; overflow-y: auto; margin-top: 0.5rem;"></pre>
+  </div>
+</div>
+
+<script>
+const dropzone = document.getElementById('dropzone');
+const fileInput = document.getElementById('file-input');
+const fileInfo = document.getElementById('file-chosen-info');
+let selectedFile = null;
+
+dropzone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  dropzone.classList.add('dragover');
+});
+
+dropzone.addEventListener('dragleave', () => {
+  dropzone.classList.remove('dragover');
+});
+
+dropzone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropzone.classList.remove('dragover');
+  if (e.dataTransfer.files.length > 0) {
+    handleFileSelection(e.dataTransfer.files[0]);
+  }
+});
+
+fileInput.addEventListener('change', (e) => {
+  if (e.target.files.length > 0) {
+    handleFileSelection(e.target.files[0]);
+  }
+});
+
+function handleFileSelection(file) {
+  selectedFile = file;
+  fileInfo.style.display = 'block';
+  fileInfo.textContent = `Selected: ${file.name} (${Math.round(file.size / 1024)} KB)`;
+}
+
+async function extractFromText() {
+  const textEl = document.getElementById('paste-text');
+  const rawText = textEl.value.trim();
+  if (rawText.length < 5) {
+    showToast('Please paste a message first (at least 5 characters).', 'error');
+    textEl.focus();
+    return;
+  }
+
+  const btn = document.getElementById('run-text-extract-btn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Extracting from message...';
+
+  try {
+    const res = await fetch('/api/extract-text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: rawText,
+        subject: document.getElementById('paste-subject').value.trim(),
+        save_to_calendar: document.getElementById('paste-save-cal').checked,
+        sync_to_google: document.getElementById('paste-sync-google').checked,
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Server error (${res.status})`);
+    }
+    renderUploadResults(data);
+    showToast(
+      `Extracted ${data.events_count} event(s)` +
+      (data.synced_count ? ` • ${data.synced_count} synced to Google Calendar!` : ''),
+      'success'
+    );
+  } catch (err) {
+    showToast(err.message || 'Failed to extract message', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🤖 Extract from Message';
+  }
+}
+
+async function submitUploadTest() {
+  if (!selectedFile) {
+    showToast('Please select or drop a PDF/image file first.', 'error');
+    return;
+  }
+
+  const btn = document.getElementById('run-extract-btn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Extracting from file...';
+
+  const formData = new FormData();
+  formData.append('file', selectedFile);
+  formData.append('subject', document.getElementById('upload-subject').value || '');
+  formData.append('save_to_calendar', document.getElementById('upload-save-cal').checked ? 'true' : 'false');
+  formData.append('sync_to_google', document.getElementById('upload-sync-google').checked ? 'true' : 'false');
+
+  try {
+    const res = await fetch('/api/upload-test', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Upload failed (${res.status})`);
+    }
+    renderUploadResults(data);
+    showToast(
+      `Extracted ${data.events_count} event(s)` +
+      (data.synced_count ? ` • ${data.synced_count} synced to Google Calendar!` : ''),
+      'success'
+    );
+  } catch (err) {
+    showToast(err.message || 'Upload extraction failed', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🤖 Extract from File';
+  }
+}
+
+function formatUploadTime12h(t) {
+  if (!t || t === 'None' || t === 'All Day') return '';
+  const parts = String(t).split(':');
+  if (parts.length < 2) return String(t);
+  let h = parseInt(parts[0], 10);
+  const m = parts[1];
+  if (Number.isNaN(h)) return String(t);
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  return `${h}:${m} ${ampm}`;
+}
+
+function createBadge(text, className) {
+  const span = document.createElement('span');
+  span.className = `badge ${className}`;
+  span.textContent = text;
+  return span;
+}
+
+function statusBadgeInfo(status) {
+  switch (status) {
+    case 'added':
+      return { label: '✅ Saved & Synced', cls: 'badge-low' };
+    case 'pending':
+      return { label: '📥 Saved to Inbox (Pending Approval)', cls: 'badge-medium' };
+    case 'duplicate':
+      return { label: '🔁 Already in Calendar', cls: 'badge-info' };
+    default:
+      return { label: '👁️ Preview Only', cls: 'badge-info' };
+  }
+}
+
+async function saveAndSyncPreviewEvent(ev, btnEl, statusBadgeEl) {
+  btnEl.disabled = true;
+  btnEl.textContent = '⏳ Saving & Syncing...';
+  try {
+    const res = await fetch('/api/events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: ev.title,
+        event_type: ev.event_type || 'notice',
+        course: ev.course || null,
+        date: ev.date,
+        start_time: ev.start_time || null,
+        end_time: ev.end_time || null,
+        location: ev.location || null,
+        description: ev.description || null,
+        sync_to_google: true,
+      }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(out.detail || `Failed (${res.status})`);
+    }
+    statusBadgeEl.className = 'badge badge-low';
+    statusBadgeEl.textContent = out.google_event_id ? '✅ Saved & Synced to Google' : '✅ Saved to Calendar';
+    btnEl.textContent = '✓ Saved';
+    showToast('Event added and synced!', 'success');
+  } catch (err) {
+    btnEl.disabled = false;
+    btnEl.textContent = '➕ Add & Sync to Calendar';
+    showToast(err.message || 'Could not save event', 'error');
+  }
+}
+
+function renderUploadResults(data) {
+  const panel = document.getElementById('upload-results-panel');
+  panel.style.display = 'block';
+  document.getElementById('results-count').textContent = data.events_count || 0;
+  document.getElementById('raw-ocr-preview').textContent = data.extracted_text_preview || '(No readable text extracted)';
+
+  const summaryEl = document.getElementById('results-summary-badges');
+  summaryEl.replaceChildren();
+  if (data.security_status) {
+    summaryEl.appendChild(createBadge(`🛡️ Security: ${data.security_status}`, 'badge-info'));
+  }
+  if (data.saved_count > 0) {
+    summaryEl.appendChild(createBadge(`💾 Saved: ${data.saved_count}`, 'badge-medium'));
+  }
+  if (data.synced_count > 0) {
+    summaryEl.appendChild(createBadge(`📅 Synced to Google: ${data.synced_count}`, 'badge-low'));
+  }
+
+  const list = document.getElementById('events-result-list');
+  list.replaceChildren();
+
+  if (!data.events || data.events.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    const icon = document.createElement('div');
+    icon.className = 'empty-state-icon';
+    icon.textContent = '🔍';
+    const msg = document.createElement('p');
+    msg.textContent = 'No structured schedule events detected in this input. Check the text preview below or add a date/time detail.';
+    empty.append(icon, msg);
+    list.appendChild(empty);
+    panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+
+  data.events.forEach((ev) => {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.style.marginBottom = '1rem';
+
+    const header = document.createElement('div');
+    header.style.cssText = 'display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; flex-wrap: wrap;';
+
+    const left = document.createElement('div');
+    const titleEl = document.createElement('h3');
+    titleEl.style.marginBottom = '0.35rem';
+    titleEl.textContent = ev.title || 'Untitled Event';
+
+    const badges = document.createElement('div');
+    badges.style.cssText = 'display: flex; gap: 0.45rem; flex-wrap: wrap;';
+    badges.appendChild(createBadge(ev.event_type || 'notice', `badge-${ev.event_type || 'notice'}`));
+    badges.appendChild(createBadge(`Priority: ${ev.priority || 'medium'}`, `badge-${ev.priority || 'medium'}`));
+    badges.appendChild(createBadge(`Confidence: ${Math.round((ev.confidence || 0) * 100)}%`, 'badge-info'));
+    if (ev.extraction_source) {
+      badges.appendChild(createBadge(`Method: ${ev.extraction_source}`, 'badge-info'));
+    }
+
+    const st = statusBadgeInfo(ev.status);
+    const statusBadge = createBadge(st.label, st.cls);
+    badges.appendChild(statusBadge);
+
+    left.append(titleEl, badges);
+
+    const right = document.createElement('div');
+    right.style.cssText = 'display: flex; flex-direction: column; align-items: flex-end; gap: 0.45rem;';
+
+    const timeStr = ev.start_time
+      ? `${formatUploadTime12h(ev.start_time)}${ev.end_time ? ' - ' + formatUploadTime12h(ev.end_time) : ''}`
+      : 'All Day';
+    const dtBox = document.createElement('div');
+    dtBox.style.cssText = 'text-align: right; font-weight: 700;';
+    dtBox.textContent = `${ev.date || 'No date'} • ${timeStr}`;
+    right.appendChild(dtBox);
+
+    if (ev.status === 'preview' && ev.date) {
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'btn btn-primary btn-sm';
+      saveBtn.textContent = '➕ Add & Sync to Calendar';
+      saveBtn.onclick = () => saveAndSyncPreviewEvent(ev, saveBtn, statusBadge);
+      right.appendChild(saveBtn);
+    }
+
+    header.append(left, right);
+    card.appendChild(header);
+
+    if (ev.course || ev.location) {
+      const meta = document.createElement('div');
+      meta.style.cssText = 'margin-top: 0.55rem; font-size: 0.9rem; display: flex; gap: 1rem; flex-wrap: wrap;';
+      if (ev.course) {
+        const c = document.createElement('span');
+        c.textContent = `📚 ${ev.course}`;
+        meta.appendChild(c);
+      }
+      if (ev.location) {
+        const l = document.createElement('span');
+        l.textContent = `📍 ${ev.location}`;
+        meta.appendChild(l);
+      }
+      card.appendChild(meta);
+    }
+
+    if (ev.description) {
+      const desc = document.createElement('p');
+      desc.className = 'text-muted';
+      desc.style.cssText = 'margin-top: 0.45rem; font-size: 0.88rem;';
+      desc.textContent = ev.description;
+      card.appendChild(desc);
+    }
+
+    if (ev.explanation) {
+      const exp = document.createElement('p');
+      exp.className = 'text-muted';
+      exp.style.cssText = 'margin-top: 0.45rem; font-size: 0.82rem; border-top: 1px solid var(--border); padding-top: 0.45rem;';
+      exp.textContent = ev.explanation;
+      card.appendChild(exp);
+    }
+
+    list.appendChild(card);
+  });
+
+  panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+</script>
+{% endblock %}

@@ -1,0 +1,15 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.db
+*.db-shm
+*.db-wal
+.env
+credentials.json
+token*.json
+*.pem
+uploads/
+*.log
+.git/

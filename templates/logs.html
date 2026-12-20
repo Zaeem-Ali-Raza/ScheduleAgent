@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+
+{% block title %}Agent Activity Logs - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h2>🤖 Agent Activity & Explainability Logs</h2>
+        <p class="subtitle">Real-time audit trace: Perception ➔ Rules ➔ Extraction ➔ Utility ➔ CSP ➔ Actions</p>
+    </div>
+    <div class="page-actions">
+        <button class="btn btn-outline" onclick="window.location.reload()">🔄 Refresh Trace</button>
+    </div>
+</div>
+
+<div class="card filter-bar">
+    <div class="stage-filter-buttons">
+        <button class="stage-filter-btn active" data-stage="" onclick="filterStage('')">All Stages</button>
+        <button class="stage-filter-btn" data-stage="perception" onclick="filterStage('perception')">🔍 Perception</button>
+        <button class="stage-filter-btn" data-stage="rules" onclick="filterStage('rules')">⚖️ Rules Filter</button>
+        <button class="stage-filter-btn" data-stage="extraction" onclick="filterStage('extraction')">🧠 Extraction</button>
+        <button class="stage-filter-btn" data-stage="utility" onclick="filterStage('utility')">📊 Utility Scoring</button>
+        <button class="stage-filter-btn" data-stage="csp" onclick="filterStage('csp')">⚠️ CSP Engine</button>
+        <button class="stage-filter-btn" data-stage="action" onclick="filterStage('action')">⚡ Actions</button>
+    </div>
+</div>
+
+<div class="logs-timeline">
+    {% for log in logs %}
+    <div class="card log-entry log-stage-{{ log.stage }}" data-stage="{{ log.stage }}">
+        <div class="log-header">
+            <div class="log-meta">
+                <span class="badge badge-stage-{{ log.stage }}">{{ log.stage|upper }}</span>
+                <span class="badge badge-level-{{ log.level }}">{{ log.level }}</span>
+                {% if log.cycle_id %}
+                <code class="cycle-id">{{ log.cycle_id }}</code>
+                {% endif %}
+            </div>
+            <span class="log-time">{{ log.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</span>
+        </div>
+
+        <div class="log-message">
+            {{ log.message }}
+        </div>
+
+        {% if log.details %}
+        <details class="log-details-accordion">
+            <summary>View Structured Trace Details (JSON)</summary>
+            <pre class="json-code-block">{{ log.details }}</pre>
+        </details>
+        {% endif %}
+    </div>
+    {% endfor %}
+
+    {% if not logs %}
+    <div class="card empty-state-card">
+        <div class="empty-icon">📜</div>
+        <h3>No Activity Logs Yet</h3>
+        <p>Trigger a scan from the top navigation to watch the agent's perception and decision loop in action.</p>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function filterStage(stage) {
+    document.querySelectorAll('.stage-filter-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.stage === stage);
+    });
+
+    const entries = document.querySelectorAll('.log-entry');
+    entries.forEach(entry => {
+        if (!stage || entry.dataset.stage === stage) {
+            entry.style.display = '';
+        } else {
+            entry.style.display = 'none';
+        }
+    });
+}
+</script>
+{% endblock %}

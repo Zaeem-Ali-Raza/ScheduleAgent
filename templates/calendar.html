@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+
+{% block title %}Calendar View - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="calendar-page-header">
+    <div class="cal-controls-left">
+        <button class="btn btn-sm btn-outline" onclick="prevPeriod()">◀ Prev</button>
+        <button class="btn btn-sm btn-outline" onclick="goToday()">Today</button>
+        <button class="btn btn-sm btn-outline" onclick="nextPeriod()">Next ▶</button>
+        <h2 id="calendar-period-title" class="cal-title">Loading...</h2>
+    </div>
+
+    <div class="cal-controls-right">
+        <div class="cal-view-tabs">
+            <button class="view-tab active" data-view="month" onclick="switchView('month')">Month</button>
+            <button class="view-tab" data-view="week" onclick="switchView('week')">Week</button>
+            <button class="view-tab" data-view="agenda" onclick="switchView('agenda')">Agenda</button>
+        </div>
+        <button class="btn btn-sm btn-primary" onclick="openCalAddModal()">➕ Add Event</button>
+        <button class="btn btn-sm btn-danger" onclick="clearPastEventsFromCal()">🧹 Clear Past</button>
+    </div>
+</div>
+
+<div class="calendar-legend">
+    <span class="legend-item"><span class="legend-dot dot-exam"></span> Exams</span>
+    <span class="legend-item"><span class="legend-dot dot-quiz"></span> Quizzes</span>
+    <span class="legend-item"><span class="legend-dot dot-assignment"></span> Assignments</span>
+    <span class="legend-item"><span class="legend-dot dot-class"></span> Classes / Labs</span>
+    <span class="legend-item"><span class="legend-dot dot-meeting"></span> Meetings</span>
+    <span class="legend-item"><span class="legend-dot dot-conflict"></span> ⚠️ CSP Clashes</span>
+</div>
+
+<!-- Calendar Dynamic Render Container -->
+<div id="calendar-grid-container" class="calendar-shell card"></div>
+
+<!-- Bottom Horizontal Slider Bar for Half-Screen / Narrow Viewports -->
+<div id="cal-hscroll-bar" class="cal-hscroll-bar" style="display: none;">
+    <span class="cal-hscroll-label">◀ Slide Calendar ▶</span>
+    <input type="range" id="cal-hscroll-range" class="cal-hscroll-range" min="0" max="100" value="0" aria-label="Scroll calendar horizontally">
+</div>
+
+<!-- Event Details Modal -->
+<div id="cal-detail-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3 id="modal-ev-title">Event Details</h3>
+            <button class="btn-icon" onclick="closeDetailModal()">✖</button>
+        </div>
+        <div class="modal-body-details">
+            <div class="detail-row">
+                <span class="detail-label">Type:</span>
+                <strong id="modal-ev-type">EXAM</strong>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">🗓️ Date:</span>
+                <span id="modal-ev-date"></span>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">⏰ Time:</span>
+                <span id="modal-ev-time"></span>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">📍 Location:</span>
+                <span id="modal-ev-loc"></span>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">Status:</span>
+                <span id="modal-ev-status" class="badge"></span>
+            </div>
+            <div class="modal-desc-box">
+                <p id="modal-ev-desc"></p>
+            </div>
+        </div>
+        <div class="modal-actions">
+            <button id="modal-approve-btn" class="btn btn-success" style="display: none;" onclick="approveModalEvent()">✅ Approve & Sync</button>
+            <button id="modal-delete-btn" class="btn btn-danger" onclick="deleteModalEvent()">🗑️ Delete</button>
+            <button class="btn btn-primary" onclick="closeDetailModal()">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Add Event Modal on Calendar -->
+<div id="cal-add-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3>➕ Add Event to Calendar</h3>
+            <button class="btn-icon" onclick="closeCalAddModal()">✖</button>
+        </div>
+        <form onsubmit="submitCalNewEvent(event)">
+            <div class="form-group">
+                <label>Title</label>
+                <input type="text" id="cal-new-title" class="form-control" required placeholder="e.g. Team Sync Meeting">
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Type</label>
+                    <select id="cal-new-type" class="form-control">
+                        <option value="meeting">Meeting</option>
+                        <option value="exam">Exam</option>
+                        <option value="quiz">Quiz</option>
+                        <option value="assignment">Assignment</option>
+                        <option value="class">Class / Lab</option>
+                        <option value="notice">Notice</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Course / Tag (Optional)</label>
+                    <input type="text" id="cal-new-course" class="form-control" placeholder="e.g. CS101">
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Date</label>
+                <input type="date" id="cal-new-date" class="form-control" required>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Start Time</label>
+                    <input type="time" id="cal-new-start" class="form-control">
+                </div>
+                <div class="form-group">
+                    <label>End Time</label>
+                    <input type="time" id="cal-new-end" class="form-control">
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Location / Link (Optional)</label>
+                <input type="text" id="cal-new-location" class="form-control" placeholder="e.g. Room 204 / Google Meet">
+            </div>
+            <div class="form-group" style="display: flex; align-items: center; gap: 0.5rem;">
+                <input type="checkbox" id="cal-new-sync" checked style="width: 16px; height: 16px;">
+                <label for="cal-new-sync" style="margin: 0; font-weight: 500;">Also add directly to Google Calendar (with reminders)</label>
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-outline" onclick="closeCalAddModal()">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save & Sync</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/calendar.js?v=6"></script>
+{% endblock %}

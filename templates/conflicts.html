@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+
+{% block title %}Schedule Conflicts - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h2>⚠️ Schedule Conflicts (CSP Resolver)</h2>
+        <p class="subtitle">Constraint Satisfaction Engine: Backtracking Search with Forward Checking & MRV Heuristics</p>
+    </div>
+</div>
+
+{% if conflicts %}
+<div class="conflicts-container">
+    {% for c in conflicts %}
+    <div class="card conflict-card" id="conflict-card-{{ c.id }}">
+        <div class="conflict-card-header">
+            <span class="badge badge-high">⚠️ Schedule Overlap Detected</span>
+            <span class="conflict-date">Date: <strong>{{ (c.event1 or c.ev1).date if (c.event1 or c.ev1) else '' }}</strong></span>
+        </div>
+
+        <div class="conflict-clash-box">
+            <div class="clash-item">
+                {% set e1 = c.event1 or c.ev1 %}
+                <div class="clash-tag">Event 1 {% if e1 and e1.event_type in ['exam', 'quiz'] %}(Fixed {{ e1.event_type|capitalize }}){% endif %}</div>
+                <h4>{{ e1.title if e1 else 'Event 1' }}</h4>
+                <p>⏰ {{ e1.start_time|fmt12 if e1 and e1.start_time else '' }}{% if e1 and e1.end_time %} - {{ e1.end_time|fmt12 }}{% endif %} {% if e1 and e1.location %}• 📍 {{ e1.location }}{% endif %}</p>
+            </div>
+            <div class="clash-vs">⚡ CLASH ⚡</div>
+            <div class="clash-item">
+                {% set e2 = c.event2 or c.ev2 %}
+                <div class="clash-tag">Event 2 {% if e2 and e2.event_type in ['exam', 'quiz'] %}(Fixed {{ e2.event_type|capitalize }}){% endif %}</div>
+                <h4>{{ e2.title if e2 else 'Event 2' }}</h4>
+                <p>⏰ {{ e2.start_time|fmt12 if e2 and e2.start_time else '' }}{% if e2 and e2.end_time %} - {{ e2.end_time|fmt12 }}{% endif %} {% if e2 and e2.location %}• 📍 {{ e2.location }}{% endif %}</p>
+            </div>
+        </div>
+
+        <p class="conflict-description">{{ c.description|fmt12_text }}</p>
+
+        <div class="csp-resolutions-panel">
+            <h4 class="resolutions-title">🤖 Handcrafted CSP Suggested Resolutions:</h4>
+            
+            {% if c.resolutions_list %}
+            <div class="resolutions-list">
+                {% for opt in c.resolutions_list %}
+                <div class="resolution-option-card">
+                    <div class="res-left">
+                        <span class="option-num">Option {{ opt.option_id }}</span>
+                        <div class="res-text">
+                            <strong>{{ opt.action|fmt12_text }}</strong>
+                            <p class="res-reason">{{ opt.reason|fmt12_text }}</p>
+                        </div>
+                    </div>
+                    <button class="btn btn-sm btn-primary" onclick="applyResolution({{ c.id }}, {{ opt.target_event_id }}, '{{ opt.new_date }}', '{{ opt.new_start_time }}', '{{ opt.new_end_time }}')">
+                        Apply This Option
+                    </button>
+                </div>
+                {% endfor %}
+            </div>
+            {% else %}
+            <p class="text-muted">No automatic non-conflicting slots found within working hours. Manual adjustment recommended.</p>
+            {% endif %}
+        </div>
+
+        <div class="conflict-actions-footer">
+            <button class="btn btn-sm btn-outline" onclick="ignoreConflict({{ c.id }})">
+                Ignore Conflict (Allow Overlap)
+            </button>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<div class="card empty-state-card">
+    <div class="empty-icon">🛡️</div>
+    <h3>Schedule is Conflict-Free!</h3>
+    <p>The Constraint Satisfaction engine found 0 overlapping commitments or exam clashes in your active schedule.</p>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function applyResolution(conflictId, targetEventId, newDate, newStart, newEnd) {
+    try {
+        const resp = await fetch(`/api/conflicts/${conflictId}/apply`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                target_event_id: targetEventId,
+                new_date: newDate,
+                new_start_time: newStart,
+                new_end_time: newEnd
+            })
+        });
+
+        if (resp.ok) {
+            showToast('Resolution applied successfully! Schedule updated.', 'success');
+            const card = document.getElementById(`conflict-card-${conflictId}`);
+            if (card) {
+                card.style.opacity = '0';
+                card.style.transform = 'scale(0.95)';
+                setTimeout(() => card.remove(), 300);
+            }
+        } else {
+            showToast('Failed to apply resolution', 'error');
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function ignoreConflict(conflictId) {
+    try {
+        const resp = await fetch(`/api/conflicts/${conflictId}/ignore`, { method: 'POST' });
+        if (resp.ok) {
+            showToast('Conflict dismissed.', 'info');
+            const card = document.getElementById(`conflict-card-${conflictId}`);
+            if (card) card.remove();
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+</script>
+{% endblock %}

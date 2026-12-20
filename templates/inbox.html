@@ -1,0 +1,243 @@
+{% extends "base.html" %}
+
+{% block title %}Review Inbox - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h2>📥 Pending Review Inbox</h2>
+        <p class="subtitle">Review events extracted by AI before adding to Google Calendar</p>
+    </div>
+    {% if events %}
+    <div class="page-actions">
+        <button class="btn btn-success" onclick="bulkApprove()">
+            <span>✅ Approve All ({{ events|length }})</span>
+        </button>
+    </div>
+    {% endif %}
+</div>
+
+{% if events %}
+<div class="inbox-cards-grid">
+    {% for ev in events %}
+    <div class="card event-card" id="event-card-{{ ev.id }}">
+        <div class="event-card-top">
+            <div class="badge-group">
+                <span class="badge badge-{{ ev.event_type }}">{{ ev.event_type }}</span>
+                {% if ev.course %}
+                <span class="badge badge-course">{{ ev.course }}</span>
+                {% endif %}
+                <span class="badge badge-priority-{{ ev.priority }}">Priority: {{ ev.priority }}</span>
+            </div>
+            <div class="confidence-meter" title="AI Extraction Confidence">
+                <span class="confidence-val">{{ (ev.confidence * 100)|round|int }}%</span>
+                <div class="progress-bar-bg">
+                    <div class="progress-bar-fill" style="width: {{ (ev.confidence * 100)|round|int }}%;"></div>
+                </div>
+            </div>
+        </div>
+
+        <h3 class="event-title" id="title-text-{{ ev.id }}">{{ ev.title }}</h3>
+        
+        <div class="event-details-grid">
+            <div class="detail-row">
+                <span class="detail-label">🗓️ Date:</span>
+                <strong id="date-text-{{ ev.id }}">{{ ev.date }}</strong>
+            </div>
+            <div class="detail-row">
+                <span class="detail-label">⏰ Time:</span>
+                <span id="time-text-{{ ev.id }}">
+                    {% if ev.start_time %}{{ ev.start_time|fmt12 }}{% if ev.end_time %} - {{ ev.end_time|fmt12 }}{% endif %}{% else %}All Day / Deadline{% endif %}
+                </span>
+            </div>
+            {% if ev.location %}
+            <div class="detail-row">
+                <span class="detail-label">📍 Venue:</span>
+                <span id="loc-text-{{ ev.id }}">{{ ev.location }}</span>
+            </div>
+            {% endif %}
+            <div class="detail-row">
+                <span class="detail-label">📎 Source:</span>
+                <span class="source-tag">
+                    {% if ev.source_attachment %}
+                    📄 {{ ev.source_attachment }}
+                    {% elif ev.source_email_id %}
+                    📧 Email (ID: {{ ev.source_email_id[:12] }}...)
+                    {% else %}
+                    📝 Extracted / Manual Entry
+                    {% endif %}
+                </span>
+            </div>
+        </div>
+
+        {% if ev.plain_description or ev.description %}
+        <p class="event-description">{{ ev.plain_description or ev.description }}</p>
+        {% endif %}
+
+        {% if ev.breakdown and ev.breakdown.explanation %}
+        <div class="ai-rationale-box">
+            <span class="ai-icon">💡</span>
+            <small>{{ ev.breakdown.explanation }}</small>
+        </div>
+        {% endif %}
+
+        <div class="event-card-actions">
+            <button class="btn btn-sm btn-outline" onclick="openEditModal({{ ev.id }}, '{{ ev.title|replace('\'', '\\\'') }}', '{{ ev.date }}', '{{ ev.start_time or '' }}', '{{ ev.end_time or '' }}', '{{ ev.location or '' }}')">
+                ✏️ Edit
+            </button>
+            <button class="btn btn-sm btn-danger" onclick="rejectEvent({{ ev.id }})">
+                ❌ Reject
+            </button>
+            <button class="btn btn-sm btn-success" onclick="approveEvent({{ ev.id }})">
+                ✅ Approve
+            </button>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<div class="card empty-state-card">
+    <div class="empty-icon">🎉</div>
+    <h3>Inbox Zero!</h3>
+    <p>All extracted events have been reviewed. New notices received in your Gmail will appear here automatically.</p>
+    <div style="margin-top: 1rem;">
+        <button class="btn btn-primary" onclick="triggerManualScan()">Scan Gmail Now</button>
+    </div>
+</div>
+{% endif %}
+
+<!-- Edit Event Modal -->
+<div id="edit-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3>Edit Event Schedule</h3>
+            <button class="btn-icon" onclick="closeEditModal()">✖</button>
+        </div>
+        <form id="edit-form" onsubmit="saveEditedEvent(event)">
+            <input type="hidden" id="edit-event-id">
+            <div class="form-group">
+                <label>Event Title</label>
+                <input type="text" id="edit-title" class="form-control" required>
+            </div>
+            <div class="form-group">
+                <label>Date (YYYY-MM-DD)</label>
+                <input type="date" id="edit-date" class="form-control" required>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Start Time (HH:MM)</label>
+                    <input type="time" id="edit-start" class="form-control">
+                </div>
+                <div class="form-group">
+                    <label>End Time (HH:MM)</label>
+                    <input type="time" id="edit-end" class="form-control">
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Location / Venue</label>
+                <input type="text" id="edit-location" class="form-control">
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-outline" onclick="closeEditModal()">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save Changes</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function approveEvent(id) {
+    try {
+        const resp = await fetch(`/api/events/${id}/approve`, { method: 'POST' });
+        if (resp.ok) {
+            showToast('Event approved and scheduled!', 'success');
+            const card = document.getElementById(`event-card-${id}`);
+            if (card) {
+                card.style.opacity = '0';
+                card.style.transform = 'scale(0.95)';
+                setTimeout(() => card.remove(), 250);
+            }
+        } else {
+            showToast('Failed to approve event', 'error');
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function rejectEvent(id) {
+    try {
+        const resp = await fetch(`/api/events/${id}/reject`, { method: 'POST' });
+        if (resp.ok) {
+            showToast('Event rejected', 'info');
+            const card = document.getElementById(`event-card-${id}`);
+            if (card) {
+                card.style.opacity = '0';
+                setTimeout(() => card.remove(), 250);
+            }
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function bulkApprove() {
+    if (!confirm('Approve all pending events and add them to your schedule?')) return;
+    try {
+        const resp = await fetch('/api/events/bulk-approve', { method: 'POST' });
+        const data = await resp.json();
+        if (resp.ok) {
+            showToast(`Approved ${data.approved_count} events!`, 'success');
+            setTimeout(() => window.location.reload(), 800);
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+function openEditModal(id, title, date, start, end, loc) {
+    document.getElementById('edit-event-id').value = id;
+    document.getElementById('edit-title').value = title;
+    document.getElementById('edit-date').value = date;
+    document.getElementById('edit-start').value = start;
+    document.getElementById('edit-end').value = end;
+    document.getElementById('edit-location').value = loc;
+    document.getElementById('edit-modal').style.display = 'flex';
+}
+
+function closeEditModal() {
+    document.getElementById('edit-modal').style.display = 'none';
+}
+
+async function saveEditedEvent(e) {
+    e.preventDefault();
+    const id = document.getElementById('edit-event-id').value;
+    const payload = {
+        title: document.getElementById('edit-title').value,
+        date: document.getElementById('edit-date').value,
+        start_time: document.getElementById('edit-start').value || null,
+        end_time: document.getElementById('edit-end').value || null,
+        location: document.getElementById('edit-location').value || null
+    };
+
+    try {
+        const resp = await fetch(`/api/events/${id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (resp.ok) {
+            showToast('Event updated successfully!', 'success');
+            closeEditModal();
+            setTimeout(() => window.location.reload(), 600);
+        } else {
+            showToast('Failed to save changes', 'error');
+        }
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+</script>
+{% endblock %}

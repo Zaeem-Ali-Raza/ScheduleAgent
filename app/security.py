@@ -1,0 +1,893 @@
+"""
+Information Security & Defensive Architecture Layer for ScheduleAgent.
+
+Provides:
+1. Cryptographic primitives (PBKDF2 PIN hashing, RFC 6238 TOTP 2FA, Key Rotation, Encrypted Backups)
+2. Tamper-evident SHA-256 hash-chained Security Audit Log & Integrity Verifier
+3. AI Prompt Injection, Phishing/Spoofing & XSS HTML Sanitization Guards
+4. Magic-byte & PDF Active-Content Malware Validator for Uploads/Attachments
+5. Sliding-window Rate Limiter, CSRF Protection & Session Anomaly Tracking
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import struct
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import HTTPException, Request, status
+from sqlalchemy.orm import Session
+
+from app.config import (
+    SECRET_KEY,
+    encrypt_pii,
+    decrypt_pii,
+    encrypt_token,
+    decrypt_token,
+)
+from app.models import (
+    ExtractedEvent,
+    OAuthToken,
+    ProcessedEmail,
+    SecurityAuditLog,
+    SecurityIncident,
+    User,
+    UserSession,
+    UserSettings,
+)
+
+GENESIS_HASH = "0" * 64
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+# Allowed upload extensions -> expected magic header check
+ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+DANGEROUS_EXTENSIONS = {
+    ".exe", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
+    ".js", ".jse", ".hta", ".msi", ".dll", ".jar", ".com", ".pif",
+}
+
+# Prompt injection signature patterns (case-insensitive)
+PROMPT_INJECTION_PATTERNS = [
+    (r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules)", "Instruction override attempt"),
+    (r"disregard\s+(the\s+)?(system|developer|above)\s+(prompt|instructions)", "System prompt bypass attempt"),
+    (r"(reveal|print|output|leak|exfiltrate)\s+(your\s+)?(system\s+prompt|api\s*key|secret|credentials|tokens?)", "Credential exfiltration prompt"),
+    (r"\b(you\s+are\s+now|act\s+as\s+an?\s+unrestricted|jailbreak|dan\s+mode)\b", "Role hijacking / jailbreak phrase"),
+    (r"<\|im_start\|>|<\|system\|>|\[INST\]|\[/INST\]", "Raw LLM control token injection"),
+    (r"font-size\s*:\s*0|display\s*:\s*none|opacity\s*:\s*0(?:\.0+)?\b", "Hidden CSS prompt payload"),
+]
+
+# Phishing / social engineering indicators
+PHISHING_PATTERNS = [
+    (r"(verify|confirm|update)\s+(your\s+)?(account\s+)?(password|credentials|banking|pin)\s*(immediately|now|within\s+\d+)", "Credential harvesting urgency"),
+    (r"account\s+(has\s+been\s+|will\s+be\s+)?(suspended|terminated|locked)\b", "Account suspension scare tactic"),
+    (r"https?://\d{1,3}(?:\.\d{1,3}){3}", "Raw IP-address hyperlink"),
+    (r"https?://[^/\s]+@[^/\s]+", "Deceptive @ userinfo phishing URL"),
+    (r"\.(exe|scr|vbs|ps1|bat|hta|jar)(\?|$|\s)", "Executable payload link or filename"),
+]
+
+# PDF active content / weaponization markers
+PDF_DANGEROUS_MARKERS = [
+    b"/JavaScript",
+    b"/JS ",
+    b"/JS\n",
+    b"/JS\r",
+    b"/Launch",
+    b"/OpenAction",
+    b"/AA ",
+    b"/RichMedia",
+    b"/EmbeddedFile",
+]
+
+
+# =============================================================================
+# 1. SENSITIVE DATA MASKING & HTML/XSS SANITIZATION
+# =============================================================================
+def mask_sensitive_text(text: str) -> str:
+    """Redacts API keys, bearer tokens, and passwords before logging or UI display."""
+    if not text:
+        return ""
+    masked = re.sub(r"AIza[0-9A-Za-z\-_]{20,}", "AIza[REDACTED]", text)
+    masked = re.sub(r"sk-[0-9A-Za-z]{16,}", "sk-[REDACTED]", masked)
+    masked = re.sub(r"(Bearer\s+)[0-9A-Za-z\.\-_]{12,}", r"\1[REDACTED]", masked, flags=re.IGNORECASE)
+    masked = re.sub(
+        r"((?:refresh_token|access_token|client_secret|password|pin)\s*[:=]\s*)['\"]?[^\s'\";,]{6,}['\"]?",
+        r"\1[REDACTED]",
+        masked,
+        flags=re.IGNORECASE,
+    )
+    return masked
+
+
+def sanitize_html_strict(raw_html: str) -> str:
+    """Strips dangerous XSS elements (<script>, <iframe>, event handlers, tracking pixels)."""
+    if not raw_html:
+        return ""
+    cleaned = re.sub(
+        r"<\s*(script|style|iframe|object|embed|applet|form|meta|link|base)[^>]*>[\s\S]*?<\s*/\s*\1\s*>",
+        "",
+        raw_html,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"<\s*(script|iframe|object|embed|meta|link|base)[^>]*/?\s*>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Remove inline JS event handlers (onload=, onerror=, onclick=, etc.)
+    cleaned = re.sub(r"\s+on[a-z]+\s*=\s*(['\"])[\s\S]*?\1", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+on[a-z]+\s*=\s*[^\s>]+", "", cleaned, flags=re.IGNORECASE)
+    # Neutralize javascript: / vbscript: URIs
+    cleaned = re.sub(r"(href|src|action)\s*=\s*(['\"])\s*(?:javascript|vbscript|data:text/html):[\s\S]*?\2", r'\1="#"', cleaned, flags=re.IGNORECASE)
+    # Strip 1x1 hidden tracking pixels
+    cleaned = re.sub(
+        r"<img[^>]*(?:width\s*=\s*['\"]?1['\"]?[^>]*height\s*=\s*['\"]?1['\"]?|height\s*=\s*['\"]?1['\"]?[^>]*width\s*=\s*['\"]?1['\"]?)[^>]*>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned
+
+
+# =============================================================================
+# 2. EMAIL PROMPT INJECTION & PHISHING GUARD
+# =============================================================================
+@dataclass
+class EmailSecurityReport:
+    risk_score: int = 0
+    is_blocked: bool = False
+    action_taken: str = "clean"  # clean, sanitized, blocked
+    threat_type: Optional[str] = None
+    severity: str = "low"
+    indicators: List[str] = field(default_factory=list)
+    sanitized_body: str = ""
+
+
+def _check_sender_spoofing(sender: str) -> Optional[str]:
+    """Detects mismatched display-name brand impersonation (e.g. 'Google Security <x@evil.com>')."""
+    if not sender or "<" not in sender:
+        return None
+    display_part, _, addr_part = sender.partition("<")
+    display_lower = display_part.lower()
+    email_addr = addr_part.rstrip(">").strip().lower()
+    domain = email_addr.split("@")[-1] if "@" in email_addr else ""
+
+    trusted_brands = {
+        "google": ("google.com", "accounts.google.com"),
+        "microsoft": ("microsoft.com", "outlook.com", "live.com"),
+        "paypal": ("paypal.com",),
+        "bank": ("bank",),
+    }
+    for brand, valid_domains in trusted_brands.items():
+        if brand in display_lower and domain and not any(vd in domain for vd in valid_domains):
+            return f"Display name claims '{brand}' but sender domain is '{domain}'"
+    return None
+
+
+def scan_email_security(
+    subject: str,
+    sender: str,
+    body_text: str,
+    raw_html: str = "",
+    attachment_names: Optional[List[str]] = None,
+    strict_mode: bool = True,
+) -> EmailSecurityReport:
+    """
+    Analyzes inbound email text & HTML for AI prompt injection, phishing links,
+    sender spoofing, and dangerous attachments before sending content to Gemini.
+    """
+    combined = f"{subject or ''}\n{body_text or ''}"
+    html_and_text = f"{combined}\n{raw_html or ''}"
+    indicators: List[str] = []
+    score = 0
+    threat_types: List[str] = []
+
+    sanitized_body = body_text or ""
+
+    # 1. Prompt injection scan
+    for pattern, label in PROMPT_INJECTION_PATTERNS:
+        target = html_and_text if "CSS" in label else combined
+        if re.search(pattern, target, flags=re.IGNORECASE):
+            indicators.append(f"Prompt Injection: {label}")
+            score += 45
+            if "prompt_injection" not in threat_types:
+                threat_types.append("prompt_injection")
+            # Strip offending line from sanitized body
+            sanitized_body = re.sub(
+                rf"^.*{pattern}.*$",
+                "[SECURITY REDACTED: SUSPECTED PROMPT INJECTION]",
+                sanitized_body,
+                flags=re.IGNORECASE | re.MULTILINE,
+            )
+
+    # 2. Phishing & malicious link scan
+    for pattern, label in PHISHING_PATTERNS:
+        if re.search(pattern, html_and_text, flags=re.IGNORECASE):
+            indicators.append(f"Phishing Risk: {label}")
+            score += 35
+            if "phishing" not in threat_types:
+                threat_types.append("phishing")
+
+    # 3. Sender display-name spoofing check
+    spoof_msg = _check_sender_spoofing(sender or "")
+    if spoof_msg:
+        indicators.append(f"Sender Spoofing: {spoof_msg}")
+        score += 40
+        threat_types.append("spoofing")
+
+    # 4. Dangerous attachment extension check
+    for fname in (attachment_names or []):
+        ext = Path(fname).suffix.lower()
+        if ext in DANGEROUS_EXTENSIONS:
+            indicators.append(f"Dangerous attachment extension '{ext}' in {Path(fname).name}")
+            score += 60
+            threat_types.append("malicious_attachment")
+
+    score = min(100, score)
+    block_threshold = 65 if strict_mode else 80
+    is_blocked = score >= block_threshold
+
+    if is_blocked:
+        action = "blocked"
+    elif indicators:
+        action = "sanitized"
+    else:
+        action = "clean"
+
+    severity = "critical" if score >= 80 else ("high" if score >= 60 else ("medium" if score >= 30 else "low"))
+
+    return EmailSecurityReport(
+        risk_score=score,
+        is_blocked=is_blocked,
+        action_taken=action,
+        threat_type=threat_types[0] if threat_types else None,
+        severity=severity,
+        indicators=indicators,
+        sanitized_body=sanitized_body,
+    )
+
+
+# =============================================================================
+# 3. FILE UPLOAD MAGIC-BYTE & PDF MALWARE VALIDATOR
+# =============================================================================
+@dataclass
+class FileValidationResult:
+    valid: bool
+    safe_filename: str
+    detected_type: str
+    threat_type: Optional[str] = None
+    reason: str = "OK"
+
+
+def validate_uploaded_file(filename: str, content_bytes: bytes, content_type: str = "") -> FileValidationResult:
+    """
+    Validates uploaded files using:
+    - Filename sanitization & double-extension blocking
+    - Size cap (10 MB)
+    - Binary magic-byte signature verification
+    - Active PDF exploit marker scanning (/JavaScript, /Launch, /OpenAction, /EmbeddedFile)
+    """
+    raw_name = Path(filename or "upload.bin").name
+    safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", raw_name)
+    if not safe_name or safe_name.startswith("."):
+        return FileValidationResult(False, "invalid", "unknown", "invalid_filename", "Invalid filename.")
+
+    # Reject path traversal or double dangerous extensions (e.g. datesheet.pdf.exe)
+    parts = [p.lower() for p in Path(safe_name).suffixes]
+    if any(ext in DANGEROUS_EXTENSIONS for ext in parts):
+        return FileValidationResult(
+            False, safe_name, "executable", "dangerous_extension",
+            f"Blocked dangerous file extension in '{safe_name}'."
+        )
+
+    ext = Path(safe_name).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return FileValidationResult(
+            False, safe_name, "unsupported", "unsupported_type",
+            f"Unsupported extension '{ext}'. Allowed: PDF, PNG, JPG, WEBP."
+        )
+
+    if not content_bytes or len(content_bytes) == 0:
+        return FileValidationResult(False, safe_name, "empty", "empty_file", "Uploaded file is empty.")
+
+    if len(content_bytes) > MAX_UPLOAD_BYTES:
+        return FileValidationResult(
+            False, safe_name, "oversized", "size_limit",
+            f"File exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."
+        )
+
+    header = content_bytes[:16]
+    detected = "unknown"
+
+    if ext == ".pdf":
+        if not header.startswith(b"%PDF-"):
+            return FileValidationResult(
+                False, safe_name, "spoofed", "magic_mismatch",
+                "Magic-byte mismatch: file extension is .pdf but binary header is not a valid PDF."
+            )
+        detected = "application/pdf"
+        # Scan PDF for embedded JavaScript or auto-launch actions
+        found_markers = [m.decode("ascii", errors="ignore").strip() for m in PDF_DANGEROUS_MARKERS if m in content_bytes]
+        if found_markers:
+            return FileValidationResult(
+                False, safe_name, detected, "malware_pdf",
+                f"Blocked PDF containing active/script markers: {', '.join(found_markers)}."
+            )
+
+    elif ext == ".png":
+        if not header.startswith(b"\x89PNG\r\n\x1a\n"):
+            return FileValidationResult(
+                False, safe_name, "spoofed", "magic_mismatch",
+                "Magic-byte mismatch: file is not a genuine PNG image."
+            )
+        detected = "image/png"
+
+    elif ext in (".jpg", ".jpeg"):
+        if not header.startswith(b"\xff\xd8\xff"):
+            return FileValidationResult(
+                False, safe_name, "spoofed", "magic_mismatch",
+                "Magic-byte mismatch: file is not a genuine JPEG image."
+            )
+        detected = "image/jpeg"
+
+    elif ext == ".webp":
+        if not (header.startswith(b"RIFF") and content_bytes[8:12] == b"WEBP"):
+            return FileValidationResult(
+                False, safe_name, "spoofed", "magic_mismatch",
+                "Magic-byte mismatch: file is not a genuine WEBP image."
+            )
+        detected = "image/webp"
+
+    return FileValidationResult(True, safe_name, detected, None, "File verified clean via magic-byte and active-content scan.")
+
+
+# =============================================================================
+# 4. TAMPER-EVIDENT HASH-CHAINED AUDIT LOGGING
+# =============================================================================
+def _compute_audit_entry_hash(
+    prev_hash: str,
+    user_id: Optional[int],
+    event_type: str,
+    severity: str,
+    ip_address: Optional[str],
+    details_json: Optional[str],
+    created_at_iso: str,
+) -> str:
+    payload = f"{prev_hash}|{user_id or 0}|{event_type}|{severity}|{ip_address or ''}|{details_json or ''}|{created_at_iso}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def extract_client_ip(request: Optional[Request]) -> str:
+    if not request:
+        return "internal"
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "unknown")[:64]
+
+
+def record_security_event(
+    db: Session,
+    user_id: Optional[int],
+    event_type: str,
+    severity: str = "info",
+    details: Optional[Dict[str, Any]] = None,
+    request: Optional[Request] = None,
+) -> Optional[SecurityAuditLog]:
+    """Appends an immutable, SHA-256 hash-chained record to security_audit_logs."""
+    try:
+        last_entry = db.query(SecurityAuditLog).order_by(SecurityAuditLog.id.desc()).first()
+        prev_hash = last_entry.entry_hash if last_entry else GENESIS_HASH
+
+        now = datetime.utcnow().replace(microsecond=0)
+        created_iso = now.isoformat()
+        ip_addr = extract_client_ip(request)
+        ua = (request.headers.get("user-agent", "")[:250] if request else "AgentWorker")
+
+        safe_details = {}
+        if details:
+            for k, v in details.items():
+                safe_details[k] = mask_sensitive_text(v) if isinstance(v, str) else v
+        details_str = json.dumps(safe_details, sort_keys=True) if safe_details else None
+
+        entry_hash = _compute_audit_entry_hash(
+            prev_hash=prev_hash,
+            user_id=user_id,
+            event_type=event_type,
+            severity=severity,
+            ip_address=ip_addr,
+            details_json=details_str,
+            created_at_iso=created_iso,
+        )
+
+        row = SecurityAuditLog(
+            user_id=user_id,
+            event_type=event_type,
+            severity=severity,
+            ip_address=ip_addr,
+            user_agent=ua,
+            details_json=details_str,
+            prev_hash=prev_hash,
+            entry_hash=entry_hash,
+            created_at=now,
+        )
+        db.add(row)
+        db.commit()
+        return row
+    except Exception as e:
+        db.rollback()
+        print(f"[SECURITY AUDIT ERROR] {e}")
+        return None
+
+
+def verify_audit_chain(db: Session) -> Dict[str, Any]:
+    """
+    Cryptographically verifies the entire SecurityAuditLog hash chain from genesis to head.
+    Detects any row tampering, insertion, or deletion.
+    """
+    rows = db.query(SecurityAuditLog).order_by(SecurityAuditLog.id.asc()).all()
+    if not rows:
+        return {
+            "valid": True,
+            "total_entries": 0,
+            "verified_entries": 0,
+            "broken_at_id": None,
+            "head_hash": GENESIS_HASH,
+            "message": "Audit ledger initialized at genesis (0 entries).",
+        }
+
+    expected_prev = GENESIS_HASH
+    verified = 0
+    for row in rows:
+        if row.prev_hash != expected_prev:
+            return {
+                "valid": False,
+                "total_entries": len(rows),
+                "verified_entries": verified,
+                "broken_at_id": row.id,
+                "head_hash": rows[-1].entry_hash,
+                "message": f"Chain break detected at audit entry #{row.id}: prev_hash mismatch.",
+            }
+        created_iso = row.created_at.replace(microsecond=0).isoformat()
+        recomputed = _compute_audit_entry_hash(
+            prev_hash=row.prev_hash,
+            user_id=row.user_id,
+            event_type=row.event_type,
+            severity=row.severity,
+            ip_address=row.ip_address,
+            details_json=row.details_json,
+            created_at_iso=created_iso,
+        )
+        if not hmac.compare_digest(row.entry_hash, recomputed):
+            return {
+                "valid": False,
+                "total_entries": len(rows),
+                "verified_entries": verified,
+                "broken_at_id": row.id,
+                "head_hash": rows[-1].entry_hash,
+                "message": f"Tampering detected at audit entry #{row.id}: entry_hash mismatch.",
+            }
+        expected_prev = row.entry_hash
+        verified += 1
+
+    return {
+        "valid": True,
+        "total_entries": len(rows),
+        "verified_entries": verified,
+        "broken_at_id": None,
+        "head_hash": rows[-1].entry_hash,
+        "message": f"All {verified} audit ledger entries cryptographically verified intact.",
+    }
+
+
+def record_security_incident(
+    db: Session,
+    user_id: int,
+    source_type: str,
+    source_ref: str,
+    threat_type: str,
+    severity: str,
+    risk_score: int,
+    indicators: List[str],
+    action_taken: str,
+    request: Optional[Request] = None,
+) -> Optional[SecurityIncident]:
+    try:
+        inc = SecurityIncident(
+            user_id=user_id,
+            source_type=source_type,
+            source_ref=(source_ref or "")[:250],
+            threat_type=threat_type,
+            severity=severity,
+            risk_score=risk_score,
+            indicators_json=json.dumps(indicators),
+            action_taken=action_taken,
+        )
+        db.add(inc)
+        db.commit()
+        record_security_event(
+            db, user_id, "incident_detected", severity=severity,
+            details={
+                "source_type": source_type,
+                "threat_type": threat_type,
+                "risk_score": risk_score,
+                "action": action_taken,
+            },
+            request=request,
+        )
+        return inc
+    except Exception as e:
+        db.rollback()
+        print(f"[INCIDENT LOG ERROR] {e}")
+        return None
+
+
+# =============================================================================
+# 5. PIN HASHING & RFC 6238 TOTP (2FA)
+# =============================================================================
+def hash_pin(pin: str) -> str:
+    """Hashes a 4-8 digit security PIN with PBKDF2-HMAC-SHA256 (200k iterations)."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, 200_000)
+    return f"pbkdf2_sha256$200000${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+
+
+def verify_pin(pin: str, stored_hash: Optional[str]) -> bool:
+    if not pin or not stored_hash:
+        return False
+    try:
+        algo, iter_str, salt_b64, dk_b64 = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        salt = base64.b64decode(salt_b64)
+        expected_dk = base64.b64decode(dk_b64)
+        candidate_dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, int(iter_str))
+        return hmac.compare_digest(candidate_dk, expected_dk)
+    except Exception:
+        return False
+
+
+def generate_totp_secret() -> str:
+    """Generates a 160-bit Base32 TOTP secret compatible with Google Authenticator."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def get_totp_uri(email: str, secret: str, issuer: str = "ScheduleAgent") -> str:
+    label = quote(f"{issuer}:{email}")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={quote(issuer)}&algorithm=SHA1&digits=6&period=30"
+
+
+def compute_totp(secret: str, for_time: Optional[int] = None, interval: int = 30) -> str:
+    """Computes a 6-digit RFC 6238 TOTP code."""
+    normalized = secret.upper().replace(" ", "")
+    padding = "=" * ((8 - len(normalized) % 8) % 8)
+    key = base64.b32decode(normalized + padding, casefold=True)
+    counter = int((for_time if for_time is not None else time.time()) // interval)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % 1_000_000).zfill(6)
+
+
+def verify_totp(secret: str, code: str, window: int = 1) -> bool:
+    """Verifies a 6-digit TOTP code allowing +-window 30s steps for clock drift."""
+    clean_code = (code or "").strip().replace(" ", "")
+    if not clean_code.isdigit() or len(clean_code) != 6:
+        return False
+    now = int(time.time())
+    for step in range(-window, window + 1):
+        candidate = compute_totp(secret, for_time=now + (step * 30))
+        if hmac.compare_digest(candidate, clean_code):
+            return True
+    return False
+
+
+# =============================================================================
+# 6. KEY ROTATION & ENCRYPTED BACKUP EXPORT / IMPORT
+# =============================================================================
+def rotate_user_encryption_key(db: Session, user: User, request: Optional[Request] = None) -> Dict[str, Any]:
+    """
+    Rotates the user's derived Fernet encryption epoch (N -> N+1) and re-encrypts
+    OAuth refresh tokens, TOTP secrets, and encrypted at-rest PII records.
+    """
+    settings = user.settings
+    if not settings:
+        settings = UserSettings(user_id=user.id)
+        db.add(settings)
+        db.flush()
+
+    old_epoch = settings.encryption_key_epoch or 1
+    new_epoch = old_epoch + 1
+    reencrypted_items = 0
+
+    # 1. Re-encrypt OAuth refresh token
+    if user.token and user.token.encrypted_refresh_token:
+        plain = decrypt_token(user.token.encrypted_refresh_token, epoch=old_epoch)
+        if plain:
+            user.token.encrypted_refresh_token = encrypt_token(plain, epoch=new_epoch)
+            reencrypted_items += 1
+
+    # 2. Re-encrypt TOTP secret
+    if settings.totp_secret_enc:
+        plain_totp = decrypt_token(settings.totp_secret_enc, epoch=old_epoch)
+        if plain_totp:
+            settings.totp_secret_enc = encrypt_token(plain_totp, epoch=new_epoch)
+            reencrypted_items += 1
+
+    # 3. Re-encrypt stored email snippets & event descriptions
+    for em in db.query(ProcessedEmail).filter(ProcessedEmail.user_id == user.id).all():
+        if em.snippet:
+            plain_snip = decrypt_pii(em.snippet, epoch=old_epoch)
+            em.snippet = encrypt_pii(plain_snip, epoch=new_epoch)
+            reencrypted_items += 1
+
+    for ev in db.query(ExtractedEvent).filter(ExtractedEvent.user_id == user.id).all():
+        if ev.description:
+            plain_desc = decrypt_pii(ev.description, epoch=old_epoch)
+            ev.description = encrypt_pii(plain_desc, epoch=new_epoch)
+            reencrypted_items += 1
+
+    settings.encryption_key_epoch = new_epoch
+    db.commit()
+
+    record_security_event(
+        db, user.id, "key_rotated", severity="info",
+        details={"old_epoch": old_epoch, "new_epoch": new_epoch, "reencrypted_items": reencrypted_items},
+        request=request,
+    )
+
+    return {
+        "old_epoch": old_epoch,
+        "new_epoch": new_epoch,
+        "reencrypted_items": reencrypted_items,
+    }
+
+
+def _derive_passphrase_fernet(passphrase: str, salt: bytes) -> Fernet:
+    key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, 200_000, dklen=32)
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def export_encrypted_backup(db: Session, user: User, passphrase: str) -> bytes:
+    """Creates a PBKDF2+Fernet encrypted JSON backup of the user's events & settings."""
+    if not passphrase or len(passphrase) < 6:
+        raise ValueError("Backup passphrase must be at least 6 characters.")
+
+    epoch = (user.settings.encryption_key_epoch if user.settings else 1) or 1
+    events = db.query(ExtractedEvent).filter(ExtractedEvent.user_id == user.id).all()
+
+    payload = {
+        "format": "ScheduleAgentBackup-v1",
+        "exported_at": datetime.utcnow().isoformat(),
+        "user_email": user.email,
+        "events": [
+            {
+                "title": ev.title,
+                "event_type": ev.event_type,
+                "course": ev.course,
+                "date": ev.date,
+                "start_time": ev.start_time,
+                "end_time": ev.end_time,
+                "location": ev.location,
+                "description": decrypt_pii(ev.description or "", epoch=epoch),
+                "confidence": ev.confidence,
+                "priority": ev.priority,
+                "status": ev.status,
+                "dedupe_hash": ev.dedupe_hash,
+            }
+            for ev in events
+        ],
+    }
+
+    salt = secrets.token_bytes(16)
+    cipher = _derive_passphrase_fernet(passphrase, salt)
+    token = cipher.encrypt(json.dumps(payload).encode("utf-8"))
+
+    envelope = {
+        "magic": "SAGENT_ENC_V1",
+        "kdf": "PBKDF2-HMAC-SHA256-200000",
+        "cipher": "Fernet-AES128-CBC-HMAC-SHA256",
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "ciphertext": token.decode("ascii"),
+    }
+    return json.dumps(envelope, indent=2).encode("utf-8")
+
+
+def import_encrypted_backup(db: Session, user: User, raw_bytes: bytes, passphrase: str) -> int:
+    """Decrypts an authenticated backup envelope and restores non-duplicate events."""
+    try:
+        envelope = json.loads(raw_bytes.decode("utf-8"))
+        if envelope.get("magic") != "SAGENT_ENC_V1":
+            raise ValueError("Invalid backup file format.")
+        salt = base64.b64decode(envelope["salt"])
+        cipher = _derive_passphrase_fernet(passphrase, salt)
+        decrypted = cipher.decrypt(envelope["ciphertext"].encode("ascii"))
+        data = json.loads(decrypted.decode("utf-8"))
+    except InvalidToken:
+        raise ValueError("Incorrect passphrase or tampered backup file (HMAC verification failed).")
+    except Exception as e:
+        raise ValueError(f"Failed to decrypt backup: {e}")
+
+    settings = user.settings
+    epoch = (settings.encryption_key_epoch if settings else 1) or 1
+    encrypt_at_rest = settings.encrypt_pii_at_rest if settings else True
+
+    existing_hashes = {
+        h[0] for h in db.query(ExtractedEvent.dedupe_hash)
+        .filter(ExtractedEvent.user_id == user.id)
+        .all()
+    }
+
+    restored = 0
+    for item in data.get("events", []):
+        d_hash = item.get("dedupe_hash")
+        if d_hash and d_hash in existing_hashes:
+            continue
+        desc = item.get("description") or ""
+        if desc and encrypt_at_rest:
+            desc = encrypt_pii(desc, epoch=epoch)
+        ev = ExtractedEvent(
+            user_id=user.id,
+            title=item.get("title", "Restored Event"),
+            event_type=item.get("event_type", "notice"),
+            course=item.get("course"),
+            date=item.get("date", datetime.utcnow().strftime("%Y-%m-%d")),
+            start_time=item.get("start_time"),
+            end_time=item.get("end_time"),
+            location=item.get("location"),
+            description=desc,
+            confidence=item.get("confidence", 0.8),
+            priority=item.get("priority", "medium"),
+            status=item.get("status", "pending"),
+            dedupe_hash=d_hash,
+        )
+        db.add(ev)
+        if d_hash:
+            existing_hashes.add(d_hash)
+        restored += 1
+
+    db.commit()
+    return restored
+
+
+# =============================================================================
+# 7. RATE LIMITER, CSRF PROTECTION & SESSION MANAGEMENT
+# =============================================================================
+class SlidingWindowRateLimiter:
+    """In-memory per-IP/route sliding-window rate limiter to mitigate brute force & DoS."""
+
+    def __init__(self):
+        self._buckets: Dict[str, Deque[float]] = defaultdict(deque)
+
+    def check(self, key: str, limit: int, window_seconds: int = 60) -> Tuple[bool, int]:
+        now = time.time()
+        cutoff = now - window_seconds
+        dq = self._buckets[key]
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            retry_after = max(1, int(dq[0] + window_seconds - now) + 1)
+            return False, retry_after
+        dq.append(now)
+        return True, 0
+
+
+rate_limiter = SlidingWindowRateLimiter()
+
+
+def get_or_create_csrf_token(request: Request) -> str:
+    token = request.session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        request.session["csrf_token"] = token
+    return token
+
+
+def verify_csrf_token(request: Request, submitted_token: Optional[str] = None) -> None:
+    """Validates CSRF token when a browser session cookie is present."""
+    # Only enforce CSRF when browser session cookie is active
+    if not request.cookies.get("assistant_session"):
+        return
+    expected = request.session.get("csrf_token")
+    candidate = submitted_token or request.headers.get("x-csrf-token")
+    if not expected or not candidate or not hmac.compare_digest(expected, candidate):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CSRF validation failed. Refresh the page and try again.",
+        )
+
+
+def _summarize_user_agent(ua: str) -> str:
+    if not ua:
+        return "Unknown Device"
+    os_name = "Windows" if "Windows" in ua else ("Android" if "Android" in ua else ("iPhone/iOS" if "iPhone" in ua or "iPad" in ua else ("Mac" if "Mac" in ua else "Linux/Other")))
+    browser = "Edge" if "Edg/" in ua else ("Chrome" if "Chrome/" in ua else ("Firefox" if "Firefox/" in ua else ("Safari" if "Safari/" in ua else "Browser")))
+    return f"{browser} on {os_name}"
+
+
+def register_user_session(db: Session, user: User, request: Request) -> str:
+    """Creates a tracked server-side UserSession record for active device & timeout control."""
+    session_id = secrets.token_urlsafe(24)
+    ip_addr = extract_client_ip(request)
+    ua = request.headers.get("user-agent", "")
+    ua_hash = hashlib.sha256(ua.encode("utf-8")).hexdigest()[:32]
+    timeout_mins = (user.settings.session_timeout_minutes if user.settings else 120) or 120
+
+    # Anomaly detection: check if IP differs from previous active sessions
+    prev_active = db.query(UserSession).filter(
+        UserSession.user_id == user.id,
+        UserSession.is_active == True,
+    ).order_by(UserSession.last_seen_at.desc()).first()
+
+    if prev_active and prev_active.ip_address and prev_active.ip_address != ip_addr:
+        record_security_incident(
+            db, user.id, "auth", "login", "anomaly", "medium", 45,
+            [f"New login IP detected: {ip_addr} (previous: {prev_active.ip_address})"],
+            "flagged", request=request,
+        )
+
+    rec = UserSession(
+        user_id=user.id,
+        session_id=session_id,
+        ip_address=ip_addr,
+        user_agent_hash=ua_hash,
+        device_label=_summarize_user_agent(ua),
+        is_active=True,
+        created_at=datetime.utcnow(),
+        last_seen_at=datetime.utcnow(),
+        expires_at=datetime.utcnow() + timedelta(minutes=timeout_mins),
+    )
+    db.add(rec)
+    db.commit()
+
+    request.session["sid"] = session_id
+    request.session["csrf_token"] = request.session.get("csrf_token") or secrets.token_urlsafe(32)
+    return session_id
+
+
+def validate_active_session(db: Session, user: User, request: Request) -> bool:
+    """Checks idle expiry & revocation for server-tracked sessions."""
+    sid = request.session.get("sid")
+    if not sid:
+        return True  # Legacy cookie without sid
+    rec = db.query(UserSession).filter(
+        UserSession.user_id == user.id,
+        UserSession.session_id == sid,
+    ).first()
+    if not rec or not rec.is_active:
+        return False
+    now = datetime.utcnow()
+    if rec.expires_at and now > rec.expires_at:
+        rec.is_active = False
+        db.commit()
+        return False
+    # Extend sliding idle window
+    timeout_mins = (user.settings.session_timeout_minutes if user.settings else 120) or 120
+    rec.last_seen_at = now
+    rec.expires_at = now + timedelta(minutes=timeout_mins)
+    db.commit()
+    return True
+
+
+def revoke_all_user_sessions(db: Session, user_id: int, except_sid: Optional[str] = None) -> int:
+    q = db.query(UserSession).filter(UserSession.user_id == user_id, UserSession.is_active == True)
+    if except_sid:
+        q = q.filter(UserSession.session_id != except_sid)
+    count = 0
+    for s in q.all():
+        s.is_active = False
+        count += 1
+    db.commit()
+    return count

@@ -1,0 +1,276 @@
+{% extends "base.html" %}
+
+{% block title %}All Events - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h2>📋 All Extracted Schedule Events</h2>
+        <p class="subtitle">Complete catalog of exams, assignments, lectures, and meetings</p>
+    </div>
+    <div class="page-actions" style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+        <button class="btn btn-primary btn-sm" onclick="openAddEventModal()">➕ Add Event</button>
+        <button class="btn btn-danger btn-sm" onclick="clearPastEvents()">🧹 Clear Past Events</button>
+    </div>
+</div>
+
+<!-- Filters Bar -->
+<div class="card filter-bar">
+    <div class="filter-group">
+        <label>Search</label>
+        <input type="text" id="filter-search" class="form-control" placeholder="Search title, venue..." oninput="filterEventsTable()">
+    </div>
+    <div class="filter-group">
+        <label>Type</label>
+        <select id="filter-type" class="form-control" onchange="filterEventsTable()">
+            <option value="">All Types</option>
+            <option value="exam">Exam</option>
+            <option value="quiz">Quiz</option>
+            <option value="assignment">Assignment</option>
+            <option value="class">Class / Lab</option>
+            <option value="meeting">Meeting</option>
+            <option value="notice">Notice</option>
+        </select>
+    </div>
+    <div class="filter-group">
+        <label>Course</label>
+        <select id="filter-course" class="form-control" onchange="filterEventsTable()">
+            <option value="">All Courses</option>
+            {% for c in courses %}
+            <option value="{{ c }}">{{ c }}</option>
+            {% endfor %}
+        </select>
+    </div>
+    <div class="filter-group">
+        <label>Status</label>
+        <select id="filter-status" class="form-control" onchange="filterEventsTable()">
+            <option value="">All Statuses</option>
+            <option value="pending">Pending</option>
+            <option value="approved">Approved</option>
+            <option value="added">Added</option>
+            <option value="conflict">Conflict</option>
+            <option value="rejected">Rejected</option>
+        </select>
+    </div>
+</div>
+
+<!-- Events Table -->
+<div class="card table-container">
+    <table class="data-table" id="events-table">
+        <thead>
+            <tr>
+                <th>Type</th>
+                <th>Course</th>
+                <th>Title</th>
+                <th>Date</th>
+                <th>Time</th>
+                <th>Location</th>
+                <th>Confidence</th>
+                <th>Priority</th>
+                <th>Status</th>
+                <th>Actions</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for ev in events %}
+            <tr class="event-row" id="event-row-{{ ev.id }}" data-title="{{ ev.title|lower }}" data-type="{{ ev.event_type }}" data-course="{{ ev.course or '' }}" data-status="{{ ev.status }}">
+                <td><span class="badge badge-{{ ev.event_type }}">{{ ev.event_type }}</span></td>
+                <td><strong>{{ ev.course or '—' }}</strong></td>
+                <td>{{ ev.title }}</td>
+                <td><code>{{ ev.date }}</code></td>
+                <td>{{ (ev.start_time|fmt12) if ev.start_time else 'All-Day' }}{% if ev.end_time %} - {{ ev.end_time|fmt12 }}{% endif %}</td>
+                <td>{{ ev.location or '—' }}</td>
+                <td>{{ (ev.confidence * 100)|round|int }}%</td>
+                <td><span class="badge badge-priority-{{ ev.priority }}">{{ ev.priority }}</span></td>
+                <td><span class="badge badge-{{ ev.status }}">{{ ev.status }}</span></td>
+                <td style="white-space: nowrap;">
+                    {% if ev.status in ['pending', 'approved', 'conflict'] %}
+                    <button class="btn btn-sm btn-success" title="Approve & Sync to Google Calendar" onclick="approveEventRow({{ ev.id }})">✅</button>
+                    {% endif %}
+                    <button class="btn btn-sm btn-danger" title="Delete from App & Google Calendar" onclick="deleteEventRow({{ ev.id }})">🗑️</button>
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% if not events %}
+    <div class="empty-state">
+        <p>No events recorded yet. Click "Scan Inbox" or "➕ Add Event" to get started.</p>
+    </div>
+    {% endif %}
+</div>
+
+<!-- Add Event Modal -->
+<div id="add-event-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3>➕ Add Schedule Event</h3>
+            <button class="btn-icon" onclick="closeAddEventModal()">✖</button>
+        </div>
+        <form onsubmit="submitNewEvent(event)">
+            <div class="form-group">
+                <label>Title</label>
+                <input type="text" id="new-ev-title" class="form-control" required placeholder="e.g. Project Sync Meeting">
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Type</label>
+                    <select id="new-ev-type" class="form-control">
+                        <option value="meeting">Meeting</option>
+                        <option value="exam">Exam</option>
+                        <option value="quiz">Quiz</option>
+                        <option value="assignment">Assignment</option>
+                        <option value="class">Class / Lab</option>
+                        <option value="notice">Notice</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Course (Optional)</label>
+                    <input type="text" id="new-ev-course" class="form-control" placeholder="e.g. CS101">
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Date</label>
+                <input type="date" id="new-ev-date" class="form-control" required>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Start Time</label>
+                    <input type="time" id="new-ev-start" class="form-control">
+                </div>
+                <div class="form-group">
+                    <label>End Time</label>
+                    <input type="time" id="new-ev-end" class="form-control">
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Location (Optional)</label>
+                <input type="text" id="new-ev-location" class="form-control" placeholder="e.g. Room 204 / Zoom">
+            </div>
+            <div class="form-group" style="display: flex; align-items: center; gap: 0.5rem;">
+                <input type="checkbox" id="new-ev-sync" checked style="width: 16px; height: 16px;">
+                <label for="new-ev-sync" style="margin: 0; font-weight: 500;">Also sync directly to Google Calendar</label>
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-outline" onclick="closeAddEventModal()">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save Event</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function filterEventsTable() {
+    const searchVal = document.getElementById('filter-search').value.toLowerCase();
+    const typeVal = document.getElementById('filter-type').value;
+    const courseVal = document.getElementById('filter-course').value;
+    const statusVal = document.getElementById('filter-status').value;
+
+    const rows = document.querySelectorAll('.event-row');
+    rows.forEach(row => {
+        const title = row.dataset.title;
+        const type = row.dataset.type;
+        const course = row.dataset.course;
+        const status = row.dataset.status;
+
+        const matchSearch = !searchVal || title.includes(searchVal);
+        const matchType = !typeVal || type === typeVal;
+        const matchCourse = !courseVal || course === courseVal;
+        const matchStatus = !statusVal || status === statusVal;
+
+        row.style.display = (matchSearch && matchType && matchCourse && matchStatus) ? '' : 'none';
+    });
+}
+
+async function approveEventRow(id) {
+    try {
+        const resp = await fetch(`/api/events/${id}/approve`, { method: 'POST' });
+        if (resp.ok) {
+            showToast('Approved & synced to Google Calendar!', 'success');
+            setTimeout(() => window.location.reload(), 600);
+        } else {
+            const err = await resp.json().catch(() => ({}));
+            showToast(err.detail || 'Approval failed', 'error');
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function deleteEventRow(id) {
+    if (!confirm('Delete this event from ScheduleAgent and Google Calendar (if synced)?')) return;
+    try {
+        const resp = await fetch(`/api/events/${id}`, { method: 'DELETE' });
+        const data = await resp.json();
+        if (resp.ok) {
+            const row = document.getElementById(`event-row-${id}`);
+            if (row) row.remove();
+            showToast(data.google_calendar_deleted ? 'Deleted from App & Google Calendar!' : 'Event deleted!', 'success');
+        } else {
+            showToast(data.detail || 'Failed to delete event', 'error');
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function clearPastEvents() {
+    if (!confirm('Delete ALL events strictly before today from ScheduleAgent and Google Calendar?')) return;
+    try {
+        const resp = await fetch('/api/events/clear-past', { method: 'POST' });
+        const data = await resp.json();
+        if (resp.ok) {
+            showToast(`Cleared ${data.deleted_count} past event(s) (${data.google_calendar_deleted} from Google Calendar)!`, 'success');
+            setTimeout(() => window.location.reload(), 800);
+        } else {
+            showToast(data.detail || 'Failed to clear past events', 'error');
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+function openAddEventModal() {
+    const today = new Date();
+    const y = today.getFullYear();
+    const m = String(today.getMonth() + 1).padStart(2, '0');
+    const d = String(today.getDate()).padStart(2, '0');
+    document.getElementById('new-ev-date').value = `${y}-${m}-${d}`;
+    document.getElementById('add-event-modal').style.display = 'flex';
+}
+
+function closeAddEventModal() {
+    document.getElementById('add-event-modal').style.display = 'none';
+}
+
+async function submitNewEvent(e) {
+    e.preventDefault();
+    const syncToGoogle = document.getElementById('new-ev-sync').checked;
+    const payload = {
+        title: document.getElementById('new-ev-title').value,
+        event_type: document.getElementById('new-ev-type').value,
+        course: document.getElementById('new-ev-course').value || null,
+        date: document.getElementById('new-ev-date').value,
+        start_time: document.getElementById('new-ev-start').value || null,
+        end_time: document.getElementById('new-ev-end').value || null,
+        location: document.getElementById('new-ev-location').value || null,
+        sync_to_google: syncToGoogle
+    };
+    const resp = await fetch('/api/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+        showToast(data.google_event_id ? 'Event added & synced to Google Calendar!' : 'Event added! Approve it to sync.', 'success');
+        closeAddEventModal();
+        setTimeout(() => window.location.reload(), 600);
+    } else {
+        showToast(data.detail || 'Failed to add event', 'error');
+    }
+}
+</script>
+{% endblock %}
