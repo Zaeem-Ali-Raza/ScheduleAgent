@@ -23,7 +23,9 @@ _RAW_DB_URL = (
     or ""
 ).strip()
 if _RAW_DB_URL.startswith("postgres://"):
-    _RAW_DB_URL = _RAW_DB_URL.replace("postgres://", "postgresql://", 1)
+    _RAW_DB_URL = _RAW_DB_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif _RAW_DB_URL.startswith("postgresql://"):
+    _RAW_DB_URL = _RAW_DB_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 DATABASE_URL = _RAW_DB_URL or (
     "sqlite:////tmp/assistant.db" if IS_VERCEL else f"sqlite:///{BASE_DIR / 'assistant.db'}"
