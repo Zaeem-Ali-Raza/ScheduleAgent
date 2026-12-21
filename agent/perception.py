@@ -345,6 +345,156 @@ def render_pdf_pages_to_vision_images(doc, page_numbers=None) -> List[Tuple[str,
     return images
 
 
+# Excel datesheet caps: a real datesheet is a few sheets x dozens of
+# rows. Bounds keep a hostile/huge workbook from flooding the AI prompt.
+XLSX_MAX_SHEETS = 10
+XLSX_MAX_ROWS_PER_SHEET = 500
+XLSX_MAX_COLS = 40
+XLSX_MAX_CELL_CHARS = 500
+XLSX_MAX_TEXT_CHARS = 60000
+
+
+def _xlsx_cell_text(value) -> str:
+    """One cell -> single-line text; dates/times in ISO form."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        if value.hour or value.minute:
+            return value.strftime("%Y-%m-%d %H:%M")
+        return value.strftime("%Y-%m-%d")
+    # datetime.date / datetime.time (datetime handled above)
+    if hasattr(value, "isoformat") and not isinstance(value, str):
+        try:
+            return value.isoformat()[:16]
+        except Exception:
+            pass
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    return text[:XLSX_MAX_CELL_CHARS]
+
+
+def _target_program_term(typed: str):
+    """(program, term) from a typed class in any order, or (None, None).
+
+    Accepts the full code (SP25-BCS-4B) and the datesheet form without
+    a section (SP25-BCS), because exam datesheets list programs, not
+    sections.
+    """
+    for parts in class_code_part_sets(typed):
+        by_kind = {_classify_part(t): t for t in parts}
+        if by_kind.get("program") and by_kind.get("term"):
+            return by_kind["program"], by_kind["term"]
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", (typed or "").upper()) if t]
+    by_kind = {}
+    for tok in tokens:
+        kind = _classify_part(tok)
+        if kind and kind not in by_kind:
+            by_kind[kind] = tok
+    if by_kind.get("program") and by_kind.get("term"):
+        return by_kind["program"], by_kind["term"]
+    return None, None
+
+
+def _row_tokens(cells: List[str]):
+    return {t for c in cells for t in re.split(r"[^A-Z0-9]+", c.upper()) if t}
+
+
+def _is_program_row(cells: List[str]) -> bool:
+    """A datesheet data row: first cell names a program+term (SP25-BCS,
+    BEN SP25, BBA FA24...). Header/title rows do not."""
+    if not cells:
+        return False
+    first = [t for t in re.split(r"[^A-Z0-9]+", cells[0].upper()) if t]
+    kinds = {_classify_part(t) for t in first}
+    return "term" in kinds and "program" in kinds
+
+
+def _extract_xlsx(path: Path, target_class: Optional[str], hint_text: str) -> DocumentExtraction:
+    """Parse an .xlsx datesheet to pipe-separated text, one row per line.
+
+    Empty cells stay empty between pipes so column alignment (subject
+    under its exam-date header) survives. When a target class is known,
+    only header rows + that program/term's rows are kept (datesheets
+    have no section, so SP25-BCS-4B keeps the SP25-BCS row); other
+    programs/sheets are dropped. If filtering matches nothing, the
+    full text is returned with a warning instead of silently empty.
+    """
+    try:
+        import openpyxl
+    except ImportError:
+        return DocumentExtraction(
+            status="failed",
+            warning="Excel support is not installed on this server (openpyxl missing).",
+        )
+    typed = (target_class or "").strip() or detect_class_code(hint_text)
+    program, term = _target_program_term(typed) if typed else (None, None)
+    try:
+        wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+    except Exception as e:
+        print(f"[PERCEPTION ERROR] Failed reading XLSX {path.name}: {type(e).__name__}")
+        return DocumentExtraction(status="failed")
+    try:
+        full_blocks: List[str] = []
+        kept_blocks: List[str] = []
+        matched_rows = 0
+        for ws in wb.worksheets[:XLSX_MAX_SHEETS]:
+            rows: List[List[str]] = []
+            for raw in ws.iter_rows(values_only=True):
+                cells = [_xlsx_cell_text(v) for v in list(raw)[:XLSX_MAX_COLS]]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if any(cells):
+                    rows.append(cells)
+                if len(rows) >= XLSX_MAX_ROWS_PER_SHEET:
+                    break
+            if not rows:
+                continue
+            lines = [" | ".join(cells) for cells in rows]
+            full_blocks.append(f"[SHEET {ws.title}]\n" + "\n".join(lines))
+            if program and term:
+                kept: List[str] = []
+                seen_program_row = False
+                for cells, line in zip(rows, lines):
+                    if _is_program_row(cells):
+                        seen_program_row = True
+                        toks = _row_tokens(cells[:1])
+                        if program in toks and term in toks:
+                            kept.append(line)
+                            matched_rows += 1
+                    elif not seen_program_row:
+                        kept.append(line)  # title/header rows (exam dates)
+                # Only include the sheet if it actually has our row;
+                # headers alone (other departments) are noise.
+                if any(_is_program_row(c) and program in _row_tokens(c[:1])
+                       and term in _row_tokens(c[:1]) for c in rows):
+                    kept_blocks.append(f"[SHEET {ws.title}]\n" + "\n".join(kept))
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
+    full_text = "\n\n".join(full_blocks).strip()[:XLSX_MAX_TEXT_CHARS]
+    if program and term:
+        if matched_rows:
+            return DocumentExtraction(
+                text="\n\n".join(kept_blocks).strip()[:XLSX_MAX_TEXT_CHARS],
+                status="ok",
+                target_class=normalize_class_code(typed),
+            )
+        return DocumentExtraction(
+            text=full_text, status="ok" if full_text else "empty",
+            target_class=normalize_class_code(typed),
+            warning=(
+                f"Class {normalize_class_code(typed)} was not found in this "
+                "Excel file, so the whole sheet was read. Check the class "
+                "code if the events look wrong."
+            ),
+        )
+    return DocumentExtraction(text=full_text, status="ok" if full_text else "empty")
+
+
 def extract_document(
     file_path: str, content_type: str = "",
     target_class: Optional[str] = None, hint_text: str = "",
@@ -374,6 +524,11 @@ def extract_document(
 
     suffix = path.suffix.lower()
     ctype = (content_type or "").lower()
+
+    # 0. Excel datesheets (.xlsx only; macros/.xlsm never reach here --
+    # validate_uploaded_file rejects them before parsing).
+    if suffix == ".xlsx" or "spreadsheetml" in ctype:
+        return _extract_xlsx(path, target_class, hint_text)
 
     # 1. PDF Documents
     if suffix == ".pdf" or "pdf" in ctype:
