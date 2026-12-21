@@ -34,9 +34,17 @@
                 <button id="scan-now-btn" class="btn btn-sm btn-primary" onclick="triggerManualScan()">
                     <span class="icon">🔄</span> <span class="hide-sm">Scan Inbox</span>
                 </button>
-                <div class="user-pill">
-                    <span class="user-name hide-sm">{{ request.session.get('user_name', 'User') }}</span>
-                    <a href="/auth/logout" class="btn-logout" title="Sign out">🚪</a>
+                <div class="user-pill" title="{{ (user.email if user else '') or request.session.get('user_email', '') }}">
+                    {% if user and user.avatar_url %}
+                    <img class="user-avatar" src="{{ user.avatar_url }}" alt="" referrerpolicy="no-referrer">
+                    {% else %}
+                    <span class="user-avatar user-avatar-initial">{{ ((user.name if user else '') or request.session.get('user_name') or 'U')[:1]|upper }}</span>
+                    {% endif %}
+                    <span class="user-identity hide-sm">
+                        <span class="user-name">{{ (user.name if user else '') or request.session.get('user_name', 'User') }}</span>
+                        <span class="user-email">{{ (user.email if user else '') or request.session.get('user_email', '') }}</span>
+                    </span>
+                    <a href="/auth/logout" class="btn-logout" title="Sign out" aria-label="Sign out">🚪</a>
                 </div>
                 {% endif %}
                 <button id="theme-toggle-btn" class="btn-icon" title="Toggle Dark/Light Mode" onclick="toggleTheme()">🌓</button>
