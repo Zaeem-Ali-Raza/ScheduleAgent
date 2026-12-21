@@ -1,7 +1,7 @@
 import hashlib
 import json
-from datetime import datetime, timedelta
-from typing import Dict, Any, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.config import encrypt_pii
@@ -15,7 +15,9 @@ from app.security import (
     record_security_event,
     mask_sensitive_text,
 )
-from agent.perception import PerceptionStage, PerceivedEmail
+from agent.perception import (
+    PerceptionStage, PerceivedEmail, GoogleNotConnectedError, GmailFetchError,
+)
 from agent.rules import RelevanceFilter
 from agent.extractor import ScheduleExtractor, ExtractedEventCandidate
 from agent.utility import UtilityEngine
@@ -51,6 +53,22 @@ def log_agent_stage(db: Session, user_id: int, cycle_id: str, stage: str, level:
         print(f"[AGENT LOG ERROR] {e}")
 
 
+def _is_past_or_invalid_date(date_str: Optional[str], timezone_str: Optional[str] = None) -> bool:
+    """True if the candidate date is before today (user tz) or unparseable."""
+    try:
+        cand_date = datetime.strptime((date_str or "").strip(), "%Y-%m-%d").date()
+    except (ValueError, AttributeError):
+        return True
+    today = date.today()
+    if timezone_str:
+        try:
+            from zoneinfo import ZoneInfo
+            today = datetime.now(ZoneInfo(timezone_str)).date()
+        except Exception:
+            pass
+    return cand_date < today
+
+
 def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     """
     Executes the complete Perception -> Decision (Rules, Extraction, Utility, CSP) -> Action loop.
@@ -73,7 +91,25 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     # 1. PERCEPTION STAGE
     # =========================================================================
     perception_stage = PerceptionStage(user, db, cycle_id=cycle_id)
-    perceptions = perception_stage.fetch_new_messages(max_results=15)
+    try:
+        perceptions = perception_stage.fetch_new_messages(max_results=15)
+    except GoogleNotConnectedError as e:
+        # B-01: real user without Google credentials -- clear state, no
+        # demo data, and no crash for the scheduler.
+        error = str(e) or "Google account connected nahi hai."
+        log_agent_stage(db, user.id, cycle_id, "perception", "error", error)
+        return {
+            "processed_emails": 0, "new_events": 0, "conflicts": 0,
+            "cycle_id": cycle_id, "status": "google_not_connected", "error": error,
+        }
+    except GmailFetchError as e:
+        # B-15: Gmail API failure must not look like an up-to-date inbox.
+        error = str(e) or "Gmail scan fail ho gaya."
+        log_agent_stage(db, user.id, cycle_id, "perception", "error", error)
+        return {
+            "processed_emails": 0, "new_events": 0, "conflicts": 0,
+            "cycle_id": cycle_id, "status": "gmail_fetch_failed", "error": error,
+        }
     log_agent_stage(
         db, user.id, cycle_id, "perception", "info",
         f"Perception discovered {len(perceptions)} candidate message(s).",
@@ -88,7 +124,9 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     # 2. RULES & RELEVANCE FILTER STAGE
     # =========================================================================
     rules_filter = RelevanceFilter(settings)
-    relevant_emails: List[PerceivedEmail] = []
+    # (email, is_trusted_sender) -- trusted verdict comes from the rules
+    # stage, never hardcoded (B-20).
+    relevant_emails: List[Tuple[PerceivedEmail, bool]] = []
 
     for email in perceptions:
         # Step 2A: Information Security Guard (Prompt Injection, Phishing & Spoofing)
@@ -181,17 +219,21 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
         )
 
         if eval_res.is_relevant:
-            relevant_emails.append(email)
+            relevant_emails.append((email, bool(eval_res.is_trusted_sender)))
 
     # =========================================================================
     # 3. EXTRACTION STAGE (Gemini + Fallback Rules)
     # =========================================================================
     extractor = ScheduleExtractor()
-    extracted_candidates: List[ExtractedEventCandidate] = []
+    extracted_candidates: List[Tuple[ExtractedEventCandidate, bool]] = []
 
-    for rel_email in relevant_emails:
-        events = extractor.extract_events(rel_email, timezone_str=settings.timezone or "Asia/Karachi")
-        extracted_candidates.extend(events)
+    for rel_email, is_trusted_sender in relevant_emails:
+        events = extractor.extract_events(
+            rel_email,
+            timezone_str=settings.timezone or "Asia/Karachi",
+            user_id=user.id,
+        )
+        extracted_candidates.extend((event, is_trusted_sender) for event in events)
         log_agent_stage(
             db, user.id, cycle_id, "extraction", "info",
             f"Extracted {len(events)} event(s) from email '{rel_email.subject}' (Source: {events[0].extraction_source if events else 'none'}).",
@@ -211,7 +253,7 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
         .all()
     )
 
-    for cand in extracted_candidates:
+    for cand, is_trusted_sender in extracted_candidates:
         d_hash = compute_dedupe_hash(cand.title, cand.date, cand.start_time or "", cand.course or "")
         if d_hash in existing_hashes:
             log_agent_stage(db, user.id, cycle_id, "utility", "info", f"Skipped duplicate event: '{cand.title}' on {cand.date}")
@@ -220,11 +262,19 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
         existing_hashes.add(d_hash)
 
         # Compute utility & confidence scores
-        u_score = utility_engine.evaluate(cand, is_trusted_sender=True)
+        u_score = utility_engine.evaluate(cand, is_trusted_sender=is_trusted_sender)
 
         # Decision on Auto-Add:
         # Never add without user approval UNLESS user enabled auto_add AND confidence >= threshold
         auto_add = settings.auto_add_enabled and (u_score.confidence >= (settings.auto_add_threshold or 0.85))
+        if auto_add and _is_past_or_invalid_date(cand.date, settings.timezone):
+            # Past (or unparseable) dates are never auto-added; the user
+            # confirms them in the Review Inbox first (B-12).
+            auto_add = False
+            log_agent_stage(
+                db, user.id, cycle_id, "utility", "warning",
+                f"Event '{cand.title}' ki date {cand.date} past/invalid hai; auto-add band, pending rakha gaya.",
+            )
         initial_status = "approved" if auto_add else "pending"
 
         stored_desc = encrypt_pii(cand.description, epoch=key_epoch) if (encrypt_at_rest and cand.description) else cand.description
@@ -277,7 +327,13 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     if approved_unsynced:
         action_svc = CalendarActionService(user, db, cycle_id=cycle_id)
         for ev in approved_unsynced:
-            already = db.query(CalendarEvent).filter_by(user_id=user.id, extracted_event_id=ev.id, status="synced").first()
+            already = db.query(CalendarEvent).filter(
+                CalendarEvent.user_id == user.id,
+                CalendarEvent.extracted_event_id == ev.id,
+                # Demo simulated sync counts as synced here so the demo
+                # cycle does not re-sync the same event every run.
+                CalendarEvent.status.in_(["synced", "simulated"]),
+            ).first()
             if not already:
                 action_svc.sync_event_to_google_calendar(ev)
 
