@@ -35,6 +35,9 @@ def ensure_sqlite_migrations():
             "email_verified": "BOOLEAN DEFAULT 1" if is_sqlite else "BOOLEAN DEFAULT TRUE",
             "email_verified_at": "TIMESTAMP",
         },
+        "oauth_tokens": {
+            "google_email": "VARCHAR(255)",
+        },
         "settings": {
             "pin_hash": "VARCHAR(255)",
             "totp_secret_enc": "TEXT",
