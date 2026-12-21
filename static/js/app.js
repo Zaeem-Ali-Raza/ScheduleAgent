@@ -1,3 +1,13 @@
+// Escape user/email-controlled text before any innerHTML interpolation.
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 // Automatic CSRF Header Injection + Step-up PIN/2FA Retry for same-origin fetch()
 (function () {
     const _origFetch = window.fetch.bind(window);
@@ -93,12 +103,14 @@ async function triggerManualScan() {
 
     try {
         const resp = await fetch('/api/scan', { method: 'POST' });
-        const data = await resp.json();
-        if (resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && !data.error) {
             showToast(`Scan complete! Processed: ${data.processed_emails || 0}, New events: ${data.new_events || 0}`, 'success');
             setTimeout(() => window.location.reload(), 1200);
         } else {
-            showToast(data.detail || 'Scan failed', 'error');
+            // e.g. 409 google_not_connected: show the real reason, don't
+            // pretend the inbox was scanned.
+            showToast(data.error || data.detail || 'Scan failed', 'error');
         }
     } catch (err) {
         showToast('Error connecting to scan service: ' + err.message, 'error');
