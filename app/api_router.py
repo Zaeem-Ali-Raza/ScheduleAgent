@@ -1229,11 +1229,16 @@ async def test_file_upload(
     temp_file_path.write_bytes(content_bytes)
 
     # 1. OCR / PyMuPDF text extraction (with status so OCR failure is
-    # surfaced to the user instead of looking like "no events found")
+    # surfaced to the user instead of looking like "no events found").
+    # Scanned PDFs also yield rendered page images for the Gemini Vision
+    # fallback, because production (Vercel) has no Tesseract binary.
+    # NOTE: ocr_warning is decided AFTER extraction below -- if Gemini
+    # Vision reads the document, there is no failure to warn about.
     ocr_status = "ok"
+    vision_images = []
     try:
-        from agent.perception import extract_text_from_file_with_status
-        extracted_text, ocr_status = extract_text_from_file_with_status(
+        from agent.perception import extract_text_and_vision_images
+        extracted_text, ocr_status, vision_images = extract_text_and_vision_images(
             str(temp_file_path), val.detected_type
         )
     except Exception:
@@ -1246,24 +1251,6 @@ async def test_file_upload(
                 ocr_status = "failed"
         elif not extracted_text:
             ocr_status = "empty"
-    ocr_warning = None
-    if ocr_status == "unavailable":
-        ocr_warning = (
-            "OCR is unavailable on this server (Tesseract is not installed), "
-            "so text could not be read from this image/scanned document. "
-            "Try a text-based PDF, paste the notice text instead, or ask the "
-            "operator to install Tesseract."
-        )
-    elif ocr_status == "failed":
-        ocr_warning = (
-            "Text extraction failed for this file. It may be corrupt or too "
-            "blurry to read - try a clearer photo or paste the text instead."
-        )
-    elif ocr_status == "empty" and not extracted_text:
-        ocr_warning = (
-            "No readable text was found in this file. If it is a photo or "
-            "scanned document, try a clearer, well-lit image."
-        )
 
     # 2. Scan extracted document text for hidden prompt injection
     strict_guard = True if not user.settings or user.settings.strict_prompt_guard is None else bool(user.settings.strict_prompt_guard)
@@ -1310,13 +1297,39 @@ async def test_file_upload(
                 content_type=val.detected_type,
                 file_size=len(content_bytes),
                 extracted_text=safe_text,
+                ocr_status=ocr_status,
+                vision_images=vision_images,
             )
         ]
     )
 
     # 4. Run Extractor (Gemini text/vision + fallback rules) & Utility scoring
     tz_name = (user.settings.timezone if user.settings else "Asia/Karachi") or "Asia/Karachi"
-    candidates = ScheduleExtractor().extract_events(mock_email, timezone_str=tz_name, user_id=user.id)
+    extractor = ScheduleExtractor()
+    candidates = extractor.extract_events(mock_email, timezone_str=tz_name, user_id=user.id)
+
+    # 4b. OCR warning only on real failure: if Gemini (Vision) read the
+    # document, local OCR being unavailable is not a user-facing problem.
+    ocr_warning = None
+    if ocr_status in ("unavailable", "failed", "empty") and extractor.last_gemini_succeeded:
+        ocr_status = "vision"
+    elif ocr_status == "unavailable":
+        ocr_warning = (
+            "Text could not be read from this image/scanned document: OCR is "
+            "unavailable on this server (Tesseract is not installed) and the "
+            "AI vision fallback could not read it either. Try a text-based "
+            "PDF or paste the notice text instead."
+        )
+    elif ocr_status == "failed":
+        ocr_warning = (
+            "Text extraction failed for this file. It may be corrupt or too "
+            "blurry to read - try a clearer photo or paste the text instead."
+        )
+    elif ocr_status == "empty" and not extracted_text:
+        ocr_warning = (
+            "No readable text was found in this file. If it is a photo or "
+            "scanned document, try a clearer, well-lit image."
+        )
     outcome = _score_and_save_candidates(
         candidates=candidates,
         user=user,
@@ -1333,6 +1346,7 @@ async def test_file_upload(
         "ocr_status": ocr_status,
         "ocr_warning": ocr_warning,
         "warning": ocr_warning,
+        "vision_used": bool(extractor.last_vision_used),
         "security_status": sec_report.action_taken,
         "filesize": len(content_bytes),
         "extracted_text_preview": safe_text[:500] if safe_text else "",
