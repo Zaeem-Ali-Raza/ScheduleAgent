@@ -29,6 +29,37 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DEMO_MODE = _env_truthy("DEMO_MODE", default=False)
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int((os.getenv(name) or "").strip())
+    except ValueError:
+        return default
+
+
+# --- Email verification / password reset -----------------------------------
+# Enforcement is OFF by default so existing users are never locked out by an
+# upgrade. Turn REQUIRE_EMAIL_VERIFICATION=true only after SMTP is configured
+# and tested; Google OAuth users (verified email) always count as verified.
+REQUIRE_EMAIL_VERIFICATION = _env_truthy("REQUIRE_EMAIL_VERIFICATION", default=False)
+EMAIL_VERIFICATION_TOKEN_TTL_HOURS = max(1, _env_int("EMAIL_VERIFICATION_TOKEN_TTL_HOURS", 24))
+PASSWORD_RESET_TOKEN_TTL_MINUTES = max(5, _env_int("PASSWORD_RESET_TOKEN_TTL_MINUTES", 60))
+
+# SMTP for verification / password-reset mail. If SMTP_HOST is empty, mail is
+# skipped (logged without content) and the app keeps working.
+SMTP_HOST = (os.getenv("SMTP_HOST") or "").strip()
+SMTP_PORT = _env_int("SMTP_PORT", 587)
+SMTP_USER = (os.getenv("SMTP_USER") or "").strip()
+SMTP_PASS = os.getenv("SMTP_PASS") or ""
+SMTP_FROM = (os.getenv("SMTP_FROM") or "").strip()
+SMTP_USE_TLS = _env_truthy("SMTP_USE_TLS", default=True)   # STARTTLS (port 587)
+SMTP_USE_SSL = _env_truthy("SMTP_USE_SSL", default=False)  # implicit TLS (port 465)
+
+# Absolute session lifetime: a login dies after this many days no matter how
+# active it is (the idle timeout in user settings still applies on top).
+# 0 disables the absolute cap (not recommended).
+SESSION_ABSOLUTE_MAX_DAYS = _env_int("SESSION_ABSOLUTE_MAX_DAYS", 7)
+
 # Production signals: a hosted platform env or a public https base URL.
 # Localhost / DEMO_MODE runs keep working with the dev fallback (with a loud
 # warning), but a real deployment must provide its own SECRET_KEY because
