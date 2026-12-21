@@ -3,15 +3,52 @@
 {% block title %}Dashboard - ScheduleAgent{% endblock %}
 
 {% block content %}
-<div class="dashboard-header">
-    <div>
-        <h2>Welcome back, {{ user.name or 'User' }}! 👋</h2>
-        <p class="subtitle">AI Schedule Monitor, Conflict Resolver & Security Shield</p>
+<section class="account-hero">
+    <div class="account-main">
+        {% if user.avatar_url %}
+        <img class="account-avatar" src="{{ user.avatar_url }}" alt="" referrerpolicy="no-referrer">
+        {% else %}
+        <span class="account-avatar account-avatar-initial">{{ (user.name or user.email or 'U')[:1]|upper }}</span>
+        {% endif %}
+        <div class="account-text">
+            <h2>Welcome back, {{ user.name or 'User' }}! 👋</h2>
+            <p class="account-email">📧 {{ user.email }}</p>
+            <div class="account-badges">
+                {% if google_connected %}
+                <span class="badge badge-success">✅ Google connected</span>
+                {% else %}
+                <span class="badge badge-medium">⚠️ Google not connected</span>
+                {% endif %}
+                <span class="badge badge-low">Last Scan: {{ last_scan_time }}</span>
+            </div>
+        </div>
     </div>
-    <div class="header-right">
-        <span class="last-sync-badge">Last Scan: <strong>{{ last_scan_time }}</strong></span>
+    <div class="quick-actions">
+        <button class="btn btn-hero" onclick="triggerManualScan()">🔄 Scan Inbox</button>
+        <a href="/upload-view" class="btn btn-hero-outline">📄 Upload</a>
+        <a href="/upload-view#paste-text-box" class="btn btn-hero-outline">💬 Paste Text</a>
+        <a href="/events-view" class="btn btn-hero-outline">➕ Add Event</a>
+        <a href="/inbox" class="btn btn-hero-outline">📥 Review{% if pending_count %} ({{ pending_count }}){% endif %}</a>
     </div>
-</div>
+</section>
+
+{% if next_event %}
+<section class="card next-event-card">
+    <div class="next-event-label">⏭️ Next upcoming event</div>
+    <div class="next-event-body">
+        <div>
+            <h3>{{ next_event.title }}</h3>
+            <p class="timeline-meta">
+                🗓️ {{ next_event.date }}
+                {% if next_event.start_time %}• ⏰ {{ next_event.start_time|fmt12 }}{% if next_event.end_time %} - {{ next_event.end_time|fmt12 }}{% endif %}{% endif %}
+                {% if next_event.location %}• 📍 {{ next_event.location }}{% endif %}
+                {% if next_event.course %}• 🎓 {{ next_event.course }}{% endif %}
+            </p>
+        </div>
+        <span class="badge badge-{{ next_event.status }}">{{ next_event.status }}</span>
+    </div>
+</section>
+{% endif %}
 
 {% if today_alerts %}
 <!-- In-App Today Reminder Panel -->
@@ -146,6 +183,10 @@
             <div style="height: 0.5rem;"></div>
             <a href="/upload-view" class="btn btn-outline btn-block">
                 📄 Upload Document to Extract
+            </a>
+            <div style="height: 0.5rem;"></div>
+            <a href="/upload-view#paste-text-box" class="btn btn-outline btn-block">
+                💬 Paste Text to Extract
             </a>
         </div>
     </div>
