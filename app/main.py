@@ -100,6 +100,12 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
     response.headers["X-XSS-Protection"] = "1; mode=block"
+    # NOTE: 'unsafe-inline' stays for now - templates still use inline
+    # <script> blocks, ~70 inline event handlers (onclick=...) and inline
+    # style attributes, all of which a strict script-src/style-src would
+    # break. Removing it needs a template refactor (external JS + addEventListener
+    # + nonces). The directives below are safe additions that need no refactor:
+    # no plugins/objects, no <base> hijack, forms only post to ourselves.
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self' 'unsafe-inline'; "
@@ -107,6 +113,9 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
         "font-src 'self' https://fonts.gstatic.com data:; "
         "img-src 'self' data: https:; "
         "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'none';"
     )
     return response
@@ -117,7 +126,9 @@ app.add_middleware(
     SessionMiddleware,
     secret_key=SECRET_KEY,
     session_cookie="assistant_session",
-    max_age=86400 * 7,  # 7 days
+    # Cookie lifetime follows the absolute session cap (server-side enforced
+    # in validate_active_session); 0/disabled falls back to 7 days.
+    max_age=86400 * (config.SESSION_ABSOLUTE_MAX_DAYS if config.SESSION_ABSOLUTE_MAX_DAYS > 0 else 7),
     same_site="lax",
     https_only=COOKIE_SECURE  # COOKIE_SECURE env; defaults on for production/https, off for localhost
 )
