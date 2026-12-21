@@ -66,8 +66,8 @@
 
     <div class="form-group" style="margin-bottom: 0.75rem;">
       <label class="form-label" for="upload-class-section">Your Class / Section (for full timetable PDF)</label>
-      <input type="text" id="upload-class-section" class="form-control" placeholder="e.g., BCS-SP25-4B">
-      <p class="text-muted" style="font-size: 0.82rem; margin-top: 0.3rem;">If the PDF contains all classes, enter your class so only your page is read.</p>
+      <input type="text" id="upload-class-section" class="form-control" placeholder="e.g., BCS-SP25-4B or SP25-BCS-4B">
+      <p class="text-muted" style="font-size: 0.82rem; margin-top: 0.3rem;">If the PDF contains all classes, enter your class so only your page is read. Any order of the parts works (BCS-SP25-4B, SP25-BCS-4B, bcs sp25 4b). It is remembered on this device for next time.</p>
     </div>
 
     <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem; font-size: 0.9rem;">
@@ -135,6 +135,23 @@ fileInput.addEventListener('change', (e) => {
   }
 });
 
+// Remember the class/section on this device only (localStorage, never
+// sent to or stored on the server beyond the upload request itself), so
+// the full-timetable flow is one tap next visit.
+const CLASS_SECTION_STORAGE_KEY = 'scheduleagent.class_section';
+const classSectionInput = document.getElementById('upload-class-section');
+try {
+  const savedClass = localStorage.getItem(CLASS_SECTION_STORAGE_KEY);
+  if (savedClass && !classSectionInput.value) classSectionInput.value = savedClass;
+} catch (e) { /* storage unavailable (private mode etc.) - ignore */ }
+classSectionInput.addEventListener('change', () => {
+  try {
+    const v = classSectionInput.value.trim();
+    if (v) localStorage.setItem(CLASS_SECTION_STORAGE_KEY, v);
+    else localStorage.removeItem(CLASS_SECTION_STORAGE_KEY);
+  } catch (e) { /* ignore */ }
+});
+
 function handleFileSelection(file) {
   selectedFile = file;
   fileInfo.style.display = 'block';
@@ -197,7 +214,11 @@ async function submitUploadTest() {
   const formData = new FormData();
   formData.append('file', selectedFile);
   formData.append('subject', document.getElementById('upload-subject').value || '');
-  formData.append('class_section', document.getElementById('upload-class-section').value.trim());
+  const classSectionValue = document.getElementById('upload-class-section').value.trim();
+  formData.append('class_section', classSectionValue);
+  try {
+    if (classSectionValue) localStorage.setItem(CLASS_SECTION_STORAGE_KEY, classSectionValue);
+  } catch (e) { /* ignore */ }
   formData.append('save_to_calendar', document.getElementById('upload-save-cal').checked ? 'true' : 'false');
   formData.append('sync_to_google', document.getElementById('upload-sync-google').checked ? 'true' : 'false');
 
