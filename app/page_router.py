@@ -7,7 +7,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
-from app.config import BASE_DIR, DEMO_MODE, VAPID_PUBLIC_KEY, decrypt_pii
+from app import config
+from app.config import BASE_DIR, VAPID_PUBLIC_KEY, decrypt_pii
 from app.database import get_db
 from app.auth import get_current_user_optional
 from app.models import (
@@ -55,6 +56,7 @@ router = APIRouter(tags=["pages"])
 def _render(request: Request, name: str, context: dict):
     ctx = dict(context)
     ctx.setdefault("csrf_token", get_or_create_csrf_token(request))
+    ctx.setdefault("demo_mode", config.DEMO_MODE)
     return templates.TemplateResponse(request=request, name=name, context=ctx)
 
 
@@ -124,7 +126,7 @@ def dashboard_page(request: Request, db: Session = Depends(get_db)):
         "deadlines": deadlines,
         "today_alerts": today_alerts,
         "last_scan_time": last_log.created_at.strftime("%Y-%m-%d %H:%M") if last_log else "Never",
-        "demo_mode": DEMO_MODE
+        "demo_mode": config.DEMO_MODE
     })
 
 
