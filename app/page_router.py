@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app import config
 from app.config import BASE_DIR, VAPID_PUBLIC_KEY, decrypt_pii
 from app.database import get_db
-from app.auth import get_current_user_optional
+from app.auth import get_current_user_optional, connected_google_email, google_account_mismatch
 from app.models import (
     User, UserSettings, ExtractedEvent, ScheduleConflict,
     AgentLog, ProcessedEmail, SecurityIncident, SecurityAuditLog, UserSession
@@ -125,6 +125,8 @@ def dashboard_page(request: Request, db: Session = Depends(get_db)):
         or (getattr(user, "token", None) is not None
             and getattr(user.token, "encrypted_refresh_token", None))
     )
+    google_email = connected_google_email(user, db)
+    google_mismatch = google_account_mismatch(user, db)
     next_event = next(
         (d for d in deadlines if d.status in ("approved", "added")),
         deadlines[0] if deadlines else None,
@@ -134,6 +136,8 @@ def dashboard_page(request: Request, db: Session = Depends(get_db)):
         "active_page": "dashboard",
         "user": user,
         "google_connected": google_connected,
+        "google_email": google_email,
+        "google_mismatch": google_mismatch,
         "next_event": next_event,
         "pending_count": pending_count,
         "conflicts_count": conflicts_count,
