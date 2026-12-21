@@ -14,6 +14,10 @@ class User(Base):
     name = Column(String(255), nullable=True)
     avatar_url = Column(String(512), nullable=True)
     password_hash = Column(String(255), nullable=True)
+    # Google account subject id ("sub"/"id" from userinfo) once linked.
+    google_id = Column(String(255), nullable=True, index=True)
+    email_verified = Column(Boolean, default=False)
+    email_verified_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -27,6 +31,26 @@ class User(Base):
     security_logs = relationship("SecurityAuditLog", back_populates="user", cascade="all, delete-orphan")
     security_incidents = relationship("SecurityIncident", back_populates="user", cascade="all, delete-orphan")
     sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
+    auth_tokens = relationship("AuthToken", back_populates="user", cascade="all, delete-orphan")
+
+
+class AuthToken(Base):
+    """Single-use, expiring account tokens (email verification, password reset).
+
+    Only the SHA-256 hash of the raw token is stored, so a database leak does
+    not hand out usable verification/reset links.
+    """
+    __tablename__ = "auth_tokens"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    purpose = Column(String(32), nullable=False, index=True)  # 'email_verify' | 'password_reset'
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    user = relationship("User", back_populates="auth_tokens")
 
 
 class OAuthToken(Base):
