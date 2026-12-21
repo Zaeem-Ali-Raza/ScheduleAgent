@@ -38,7 +38,9 @@ from app.config import (
     encrypt_access_token,
     decrypt_access_token,
 )
+from app import config as app_config
 from app.models import (
+    AuthToken,
     ExtractedEvent,
     OAuthToken,
     ProcessedEmail,
@@ -871,6 +873,9 @@ def register_user_session(db: Session, user: User, request: Request) -> str:
             "flagged", request=request,
         )
 
+    now = datetime.utcnow()
+    idle_expiry = now + timedelta(minutes=timeout_mins)
+    absolute_expiry = _absolute_session_deadline(now)
     rec = UserSession(
         user_id=user.id,
         session_id=session_id,
@@ -878,40 +883,76 @@ def register_user_session(db: Session, user: User, request: Request) -> str:
         user_agent_hash=ua_hash,
         device_label=_summarize_user_agent(ua),
         is_active=True,
-        created_at=datetime.utcnow(),
-        last_seen_at=datetime.utcnow(),
-        expires_at=datetime.utcnow() + timedelta(minutes=timeout_mins),
+        created_at=now,
+        last_seen_at=now,
+        expires_at=min(idle_expiry, absolute_expiry) if absolute_expiry else idle_expiry,
     )
     db.add(rec)
     db.commit()
 
     request.session["sid"] = session_id
+    # Absolute-lifetime anchor, also used for legacy sid-less cookies.
+    request.session["auth_created_at"] = int(now.timestamp())
     # Always regenerate the CSRF token with the new session id - a token
     # issued to the anonymous/pre-login session must not survive login.
     request.session["csrf_token"] = secrets.token_urlsafe(32)
     return session_id
 
 
+def _absolute_session_deadline(created_at: datetime) -> Optional[datetime]:
+    """Hard cap on a login's lifetime (SESSION_ABSOLUTE_MAX_DAYS; 0 = off)."""
+    max_days = getattr(app_config, "SESSION_ABSOLUTE_MAX_DAYS", 7)
+    if not max_days or max_days <= 0:
+        return None
+    return created_at + timedelta(days=max_days)
+
+
 def validate_active_session(db: Session, user: User, request: Request) -> bool:
-    """Checks idle expiry & revocation for server-tracked sessions."""
+    """Checks idle expiry, absolute expiry & revocation for sessions.
+
+    The idle window slides with activity, but the absolute deadline
+    (login time + SESSION_ABSOLUTE_MAX_DAYS) never moves: an active session
+    still dies at the cap and the user must sign in again.
+    """
+    now = datetime.utcnow()
     sid = request.session.get("sid")
     if not sid:
-        return True  # Legacy cookie without sid
+        # Legacy cookie without sid: enforce the absolute cap from the
+        # login anchor if present; grandfather pre-upgrade cookies by
+        # starting their clock now instead of logging everyone out.
+        anchor = request.session.get("auth_created_at")
+        if anchor:
+            deadline = _absolute_session_deadline(datetime.utcfromtimestamp(int(anchor)))
+            if deadline and now > deadline:
+                return False
+        else:
+            request.session["auth_created_at"] = int(now.timestamp())
+        return True
     rec = db.query(UserSession).filter(
         UserSession.user_id == user.id,
         UserSession.session_id == sid,
     ).first()
     if not rec or not rec.is_active:
         return False
-    now = datetime.utcnow()
+    absolute_deadline = _absolute_session_deadline(rec.created_at) if rec.created_at else None
+    if absolute_deadline and now > absolute_deadline:
+        rec.is_active = False
+        db.commit()
+        record_security_event(
+            db, user.id, "session_absolute_expired", "info",
+            {"max_days": getattr(app_config, "SESSION_ABSOLUTE_MAX_DAYS", 7)},
+            request=request,
+        )
+        return False
     if rec.expires_at and now > rec.expires_at:
         rec.is_active = False
         db.commit()
         return False
-    # Extend sliding idle window
+    # Extend sliding idle window, never past the absolute deadline.
     timeout_mins = (user.settings.session_timeout_minutes if user.settings else 120) or 120
     rec.last_seen_at = now
-    rec.expires_at = now + timedelta(minutes=timeout_mins)
+    idle_expiry = now + timedelta(minutes=timeout_mins)
+    rec.expires_at = min(idle_expiry, absolute_deadline) if absolute_deadline else idle_expiry
     db.commit()
     return True
 
@@ -926,3 +967,111 @@ def revoke_all_user_sessions(db: Session, user_id: int, except_sid: Optional[str
         count += 1
     db.commit()
     return count
+
+
+# =============================================================================
+# 8. ACCOUNT TOKENS: EMAIL VERIFICATION & PASSWORD RESET
+# =============================================================================
+TOKEN_PURPOSE_EMAIL_VERIFY = "email_verify"
+TOKEN_PURPOSE_PASSWORD_RESET = "password_reset"
+
+
+def _hash_auth_token(raw_token: str) -> str:
+    return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+
+
+def create_auth_token(db: Session, user: User, purpose: str, ttl: timedelta) -> str:
+    """Issue a single-use token; only its SHA-256 hash is stored.
+
+    Issuing a new token invalidates every earlier unused token for the same
+    purpose, so only the most recent email link works.
+    """
+    now = datetime.utcnow()
+    db.query(AuthToken).filter(
+        AuthToken.user_id == user.id,
+        AuthToken.purpose == purpose,
+        AuthToken.used_at.is_(None),
+    ).update({"used_at": now}, synchronize_session=False)
+    raw_token = secrets.token_urlsafe(32)
+    db.add(AuthToken(
+        user_id=user.id,
+        purpose=purpose,
+        token_hash=_hash_auth_token(raw_token),
+        expires_at=now + ttl,
+        created_at=now,
+    ))
+    db.commit()
+    return raw_token
+
+
+def peek_auth_token(db: Session, raw_token: str, purpose: str) -> Optional[AuthToken]:
+    """Return the token row if it exists, is unused and unexpired (no consume)."""
+    if not raw_token:
+        return None
+    rec = db.query(AuthToken).filter(
+        AuthToken.token_hash == _hash_auth_token(raw_token),
+        AuthToken.purpose == purpose,
+    ).first()
+    if not rec or rec.used_at is not None:
+        return None
+    if rec.expires_at and datetime.utcnow() > rec.expires_at:
+        return None
+    return rec
+
+
+def consume_auth_token(db: Session, raw_token: str, purpose: str) -> Optional[User]:
+    """Validate + burn a token (single-use). Returns its user or None."""
+    rec = peek_auth_token(db, raw_token, purpose)
+    if not rec:
+        return None
+    now = datetime.utcnow()
+    rec.used_at = now
+    # Any other outstanding links for this purpose die with it.
+    db.query(AuthToken).filter(
+        AuthToken.user_id == rec.user_id,
+        AuthToken.purpose == purpose,
+        AuthToken.used_at.is_(None),
+    ).update({"used_at": now}, synchronize_session=False)
+    user = db.query(User).filter(User.id == rec.user_id).first()
+    db.commit()
+    return user
+
+
+def send_verification_email(db: Session, user: User) -> bool:
+    """Create a verification token and email the link (best effort)."""
+    from app import mailer
+
+    ttl_hours = getattr(app_config, "EMAIL_VERIFICATION_TOKEN_TTL_HOURS", 24)
+    raw_token = create_auth_token(
+        db, user, TOKEN_PURPOSE_EMAIL_VERIFY, timedelta(hours=ttl_hours)
+    )
+    link = f"{app_config.PUBLIC_BASE_URL}/auth/verify-email?token={quote(raw_token)}"
+    body = (
+        f"Assalam-o-Alaikum {user.name or ''},\n\n"
+        "Please verify your ScheduleAgent account email by opening this link:\n"
+        f"{link}\n\n"
+        f"The link expires in {ttl_hours} hours and can be used once. "
+        "If you did not create this account, ignore this email.\n"
+    )
+    return mailer.send_email(user.email, "Verify your ScheduleAgent email", body)
+
+
+def send_password_reset_email(db: Session, user: User) -> bool:
+    """Create a password-reset token and email the link (best effort)."""
+    from app import mailer
+
+    ttl_minutes = getattr(app_config, "PASSWORD_RESET_TOKEN_TTL_MINUTES", 60)
+    raw_token = create_auth_token(
+        db, user, TOKEN_PURPOSE_PASSWORD_RESET, timedelta(minutes=ttl_minutes)
+    )
+    link = f"{app_config.PUBLIC_BASE_URL}/auth/reset-password?token={quote(raw_token)}"
+    body = (
+        f"Assalam-o-Alaikum {user.name or ''},\n\n"
+        "A password reset was requested for your ScheduleAgent account. "
+        "Open this link to choose a new password:\n"
+        f"{link}\n\n"
+        f"The link expires in {ttl_minutes} minutes and can be used once. "
+        "If you did not request this, ignore this email - your password "
+        "will not change.\n"
+    )
+    return mailer.send_email(user.email, "Reset your ScheduleAgent password", body)
