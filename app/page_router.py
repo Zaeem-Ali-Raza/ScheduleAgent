@@ -117,9 +117,24 @@ def dashboard_page(request: Request, db: Session = Depends(get_db)):
         AgentLog.stage == "action"
     ).order_by(AgentLog.created_at.desc()).first()
 
+    # Google is connected when the account is linked to a Google identity
+    # or an OAuth refresh token is stored. Only the boolean reaches the
+    # template -- never any token material.
+    google_connected = bool(
+        getattr(user, "google_id", None)
+        or (getattr(user, "token", None) is not None
+            and getattr(user.token, "encrypted_refresh_token", None))
+    )
+    next_event = next(
+        (d for d in deadlines if d.status in ("approved", "added")),
+        deadlines[0] if deadlines else None,
+    )
+
     return _render(request, "dashboard.html", {
         "active_page": "dashboard",
         "user": user,
+        "google_connected": google_connected,
+        "next_event": next_event,
         "pending_count": pending_count,
         "conflicts_count": conflicts_count,
         "upcoming_count": upcoming_count,
