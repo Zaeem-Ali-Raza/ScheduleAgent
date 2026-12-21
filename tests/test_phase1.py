@@ -199,6 +199,8 @@ async def test_email_password_auth_and_ics_export():
     async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000", follow_redirects=True) as client:
         land = await client.get("/")
         assert land.status_code == 200
+        assert (await client.get("/privacy")).status_code == 200
+        assert (await client.get("/terms")).status_code == 200
         csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', land.text).group(1)
 
         # Register new free personal account

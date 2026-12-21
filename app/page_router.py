@@ -303,3 +303,13 @@ def security_page(request: Request, db: Session = Depends(get_db)):
         "current_sid": request.session.get("sid"),
         "blocked_count": sum(1 for i in incidents if i.action_taken == "blocked"),
     })
+
+
+@router.get("/privacy", response_class=HTMLResponse)
+def privacy_page(request: Request, user: User = Depends(get_current_user_optional)):
+    return _render(request, "privacy.html", {"active_page": "privacy", "user": user})
+
+
+@router.get("/terms", response_class=HTMLResponse)
+def terms_page(request: Request, user: User = Depends(get_current_user_optional)):
+    return _render(request, "terms.html", {"active_page": "terms", "user": user})
