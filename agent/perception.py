@@ -2,8 +2,9 @@ import os
 import re
 import html
 import base64
+import shutil
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from dataclasses import dataclass, field
 from datetime import datetime
 from sqlalchemy.orm import Session
@@ -12,7 +13,7 @@ import pytesseract
 import pymupdf
 from googleapiclient.discovery import build
 
-from app.config import TESSERACT_PATH, UPLOAD_DIR, BASE_DIR
+from app.config import DEMO_MODE, TESSERACT_PATH, UPLOAD_DIR, BASE_DIR
 from app.auth import get_google_credentials
 from app.models import User, ProcessedEmail, Attachment, AgentLog
 from app.security import sanitize_html_strict, validate_uploaded_file, record_security_incident
@@ -20,6 +21,60 @@ from app.security import sanitize_html_strict, validate_uploaded_file, record_se
 # Configure Tesseract path
 if os.path.exists(TESSERACT_PATH):
     pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
+
+# The only account that may ever receive demo/sample data. DEMO_MODE alone
+# must never leak demo messages (or fake calendar syncs) to a real user
+# whose Google credentials are missing/expired (B-01/B-02).
+DEMO_USER_EMAIL = "preview@scheduleagent.app"
+
+GOOGLE_NOT_CONNECTED_MESSAGE = (
+    "Google account connected nahi hai. Gmail scan karne ke liye pehle "
+    "apna Google account connect karein."
+)
+
+
+class GoogleNotConnectedError(Exception):
+    """Raised when a real (non-demo) user has no usable Google credentials.
+
+    Callers (agent cycle / scheduler) must surface this as a clear
+    "google_not_connected" state instead of silently serving demo data.
+    """
+
+
+class GmailFetchError(Exception):
+    """Raised when the Gmail API call itself fails (B-15).
+
+    Distinct from an empty inbox: callers must surface the error instead
+    of reporting "inbox up to date".
+    """
+
+
+def is_demo_user(user: Optional[User]) -> bool:
+    """True only for the shared preview/demo account."""
+    return bool(user) and (getattr(user, "email", "") or "").strip().lower() == DEMO_USER_EMAIL
+
+
+def demo_mode_enabled() -> bool:
+    """DEMO_MODE env flag (re-read so tests/runtime toggles are honoured)."""
+    raw = os.getenv("DEMO_MODE")
+    if raw is None:
+        return bool(DEMO_MODE)
+    return raw.strip().lower() in ("true", "1", "yes")
+
+
+def tesseract_available() -> bool:
+    """True if a usable Tesseract binary exists (configured path or PATH)."""
+    candidates = [TESSERACT_PATH, getattr(pytesseract.pytesseract, "tesseract_cmd", None)]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        candidate = str(candidate)
+        if os.sep in candidate or (os.altsep and os.altsep in candidate):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return True
+        elif shutil.which(candidate):
+            return True
+    return shutil.which("tesseract") is not None
 
 
 @dataclass
@@ -29,6 +84,8 @@ class PerceivedAttachment:
     content_type: str
     file_size: int
     extracted_text: str = ""
+    # "ok" | "failed" | "unavailable" | "empty" | "" (extraction not run)
+    ocr_status: str = ""
 
 
 @dataclass
@@ -63,22 +120,32 @@ def clean_html_to_text(raw_html: str) -> str:
     return '\n'.join(lines)
 
 
-def extract_text_from_file(file_path: str, content_type: str = "") -> str:
+def extract_text_from_file_with_status(
+    file_path: str, content_type: str = ""
+) -> Tuple[str, str]:
     """
-    Extracts text from a document.
+    Extracts text from a document and reports how extraction went (B-09).
+
+    Returns ``(text, status)`` where status is one of:
+    - "ok":          text was extracted
+    - "empty":       file missing/unsupported, or extraction ran but found no text
+    - "unavailable": OCR was needed but the Tesseract binary is not installed
+    - "failed":      extraction raised an error (corrupt file, OCR failure, ...)
+
     - Text PDFs: PyMuPDF page.get_text()
     - Scanned PDFs: renders page pixmap and runs Tesseract OCR
     - Images (PNG, JPG, JPEG): Tesseract OCR
     """
     path = Path(file_path)
     if not path.exists():
-        return ""
+        return "", "empty"
 
     suffix = path.suffix.lower()
-    extracted_parts = []
+    ctype = (content_type or "").lower()
 
     # 1. PDF Documents
-    if suffix == ".pdf" or "pdf" in content_type.lower():
+    if suffix == ".pdf" or "pdf" in ctype:
+        doc = None
         try:
             doc = pymupdf.open(str(path))
             full_text = ""
@@ -88,51 +155,76 @@ def extract_text_from_file(file_path: str, content_type: str = "") -> str:
 
             # Check if text is sufficient or if it's a scanned PDF
             if len(full_text.strip()) > 40:
-                doc.close()
-                return full_text.strip()
+                return full_text.strip(), "ok"
 
-            # Scanned PDF: Fall back to OCR on rendered pages
+            # Scanned PDF: OCR is required to read it.
+            if not tesseract_available():
+                print(f"[PERCEPTION OCR] Tesseract unavailable; cannot OCR scanned PDF {path.name}.")
+                return full_text.strip(), "unavailable"
+
             print(f"[PERCEPTION OCR] Scanned PDF detected at {path.name}, running Tesseract OCR...")
             ocr_text = []
             for page_num, page in enumerate(doc):
                 pix = page.get_pixmap(dpi=200)
-                # Save temp image for Tesseract
                 temp_img_path = path.parent / f"_temp_page_{page_num}.png"
-                pix.save(str(temp_img_path))
-                with Image.open(str(temp_img_path)) as img:
-                    page_ocr = pytesseract.image_to_string(img)
-                    ocr_text.append(page_ocr)
-                if temp_img_path.exists():
-                    os.remove(temp_img_path)
-            doc.close()
-            return "\n".join(ocr_text).strip()
+                try:
+                    pix.save(str(temp_img_path))
+                    with Image.open(str(temp_img_path)) as img:
+                        ocr_text.append(pytesseract.image_to_string(img))
+                finally:
+                    if temp_img_path.exists():
+                        os.remove(temp_img_path)
+            text = "\n".join(ocr_text).strip() or full_text.strip()
+            return text, ("ok" if text else "empty")
 
+        except pytesseract.TesseractNotFoundError:
+            print(f"[PERCEPTION OCR] Tesseract binary not found for PDF {path.name}.")
+            return "", "unavailable"
         except Exception as e:
             print(f"[PERCEPTION ERROR] Failed reading PDF {path.name}: {e}")
-            return ""
+            return "", "failed"
+        finally:
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
 
     # 2. Images (PNG, JPG, JPEG, WEBP, BMP)
-    elif suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp") or "image" in content_type.lower():
+    elif suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp") or "image" in ctype:
+        if not tesseract_available():
+            print(f"[PERCEPTION OCR] Tesseract unavailable; cannot OCR image {path.name}.")
+            return "", "unavailable"
         try:
             with Image.open(str(path)) as img:
                 # Convert RGBA/P to RGB for clean OCR
                 if img.mode in ("RGBA", "P"):
                     img = img.convert("RGB")
-                text = pytesseract.image_to_string(img)
-                return text.strip()
+                text = pytesseract.image_to_string(img).strip()
+            return text, ("ok" if text else "empty")
+        except pytesseract.TesseractNotFoundError:
+            print(f"[PERCEPTION OCR] Tesseract binary not found for image {path.name}.")
+            return "", "unavailable"
         except Exception as e:
             print(f"[PERCEPTION ERROR] OCR failed for image {path.name}: {e}")
-            return ""
+            return "", "failed"
 
     # 3. Plain text files
     elif suffix in (".txt", ".csv"):
         try:
-            return path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            return ""
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            return text, ("ok" if text.strip() else "empty")
+        except Exception as e:
+            print(f"[PERCEPTION ERROR] Failed reading text file {path.name}: {e}")
+            return "", "failed"
 
-    return ""
+    return "", "empty"
 
+
+def extract_text_from_file(file_path: str, content_type: str = "") -> str:
+    """Backward-compatible wrapper: extracted text only (see *_with_status)."""
+    text, _status = extract_text_from_file_with_status(file_path, content_type)
+    return text
 
 class PerceptionStage:
     """
@@ -144,6 +236,8 @@ class PerceptionStage:
         self.user = user
         self.db = db
         self.cycle_id = cycle_id or datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        # Last perception failure (not-connected / Gmail API error), if any.
+        self.last_error: Optional[str] = None
         self.user_upload_dir = UPLOAD_DIR / str(user.id)
         self.user_upload_dir.mkdir(parents=True, exist_ok=True)
 
@@ -163,12 +257,31 @@ class PerceptionStage:
     def fetch_new_messages(self, max_results: int = 15) -> List[PerceivedEmail]:
         """
         Fetches unprocessed Gmail messages incrementally.
-        Falls back to demo/sample messages if no active Google credentials or if DEMO_MODE is true.
+
+        Demo/sample messages are returned ONLY for the demo (preview) user.
+        A real user without usable Google credentials -- even when
+        DEMO_MODE=true -- gets GoogleNotConnectedError, never demo data
+        (B-01). Gmail API failures raise GmailFetchError instead of a
+        silent empty list (B-15).
         """
-        credentials = get_google_credentials(self.user, self.db)
+        self.last_error = None
+        try:
+            credentials = get_google_credentials(self.user, self.db)
+        except Exception as e:
+            # Expired/revoked token refresh etc.: treat as not connected.
+            print(f"[PERCEPTION ERROR] Google credentials unavailable: {e}")
+            credentials = None
         if not credentials:
-            self.log("info", "No active Google credentials; fetching simulated demo messages.")
-            return self.fetch_demo_messages()
+            if is_demo_user(self.user):
+                self.log("info", "Demo user; fetching simulated demo messages.")
+                return self.fetch_demo_messages()
+            self.last_error = GOOGLE_NOT_CONNECTED_MESSAGE
+            self.log(
+                "error",
+                "Google account connected nahi hai; demo data real user ko nahi diya gaya.",
+                {"error": GOOGLE_NOT_CONNECTED_MESSAGE, "demo_mode": demo_mode_enabled()},
+            )
+            raise GoogleNotConnectedError(GOOGLE_NOT_CONNECTED_MESSAGE)
 
         try:
             service = build("gmail", "v1", credentials=credentials, cache_discovery=False)
@@ -208,8 +321,10 @@ class PerceptionStage:
             return perceived_list
 
         except Exception as e:
+            # B-15: surface the failure; [] would look like "inbox up to date".
+            self.last_error = f"Gmail scan fail ho gaya: {e}"
             self.log("error", f"Gmail perception failed: {str(e)}", {"error": str(e)})
-            return []
+            raise GmailFetchError(self.last_error) from e
 
     def _parse_gmail_message(self, service, full_msg: dict) -> Optional[PerceivedEmail]:
         msg_id = full_msg.get("id")
@@ -324,15 +439,24 @@ class PerceptionStage:
 
                         save_path.write_bytes(file_bytes)
 
-                        # Run PyMuPDF / OCR
-                        extracted_text = extract_text_from_file(str(save_path), mime_type)
+                        # Run PyMuPDF / OCR (status surfaces OCR failures, B-09)
+                        extracted_text, ocr_status = extract_text_from_file_with_status(
+                            str(save_path), mime_type
+                        )
+                        if ocr_status in ("unavailable", "failed"):
+                            self.log(
+                                "warning",
+                                f"Attachment '{filename}' se text extract nahi ho saka (ocr_status={ocr_status}).",
+                                {"ocr_status": ocr_status},
+                            )
 
                         perceived_att = PerceivedAttachment(
                             filename=filename,
                             file_path=str(save_path),
                             content_type=mime_type,
                             file_size=len(file_bytes),
-                            extracted_text=extracted_text
+                            extracted_text=extracted_text,
+                            ocr_status=ocr_status
                         )
                         attachments_list.append(perceived_att)
                     except Exception as e:
@@ -383,18 +507,22 @@ class PerceptionStage:
                 file_full = samples_dir / file_rel
                 content_type = att_meta.get("content_type", "")
                 extracted_text = ""
+                ocr_status = "empty"
                 file_size = 0
                 if file_full.exists():
                     file_size = file_full.stat().st_size
                     # Perform PyMuPDF / OCR extraction
-                    extracted_text = extract_text_from_file(str(file_full), content_type)
+                    extracted_text, ocr_status = extract_text_from_file_with_status(
+                        str(file_full), content_type
+                    )
 
                 attachments.append(PerceivedAttachment(
                     filename=att_meta.get("filename", file_rel),
                     file_path=str(file_full),
                     content_type=content_type,
                     file_size=file_size,
-                    extracted_text=extracted_text
+                    extracted_text=extracted_text,
+                    ocr_status=ocr_status
                 ))
 
             results.append(PerceivedEmail(
