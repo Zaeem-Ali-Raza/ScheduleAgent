@@ -53,6 +53,23 @@ class AuthToken(Base):
     user = relationship("User", back_populates="auth_tokens")
 
 
+class LoginLockout(Base):
+    """Per-email failed-password lockout state.
+
+    Keyed by SHA-256 of the normalised email and created for unknown
+    addresses too, so lockout behaviour cannot be used to enumerate which
+    emails have accounts. No raw email is stored here.
+    """
+    __tablename__ = "login_lockouts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email_hash = Column(String(64), unique=True, nullable=False, index=True)
+    failed_count = Column(Integer, default=0, nullable=False)
+    locked_until = Column(DateTime, nullable=True)
+    last_failed_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class OAuthToken(Base):
     __tablename__ = "oauth_tokens"
 
