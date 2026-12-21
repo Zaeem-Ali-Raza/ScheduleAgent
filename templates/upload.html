@@ -11,7 +11,7 @@
 
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 1.25rem; align-items: start; margin-bottom: 1.5rem;">
   <!-- BOX 1: Paste Group Message / Notice Text -->
-  <div class="card" id="paste-box-card">
+  <div class="card" id="paste-text-box">
     <h2 style="margin-bottom: 0.35rem;">💬 Paste Group Message / Notice Text</h2>
     <p class="text-muted" style="font-size: 0.88rem; margin-bottom: 1rem;">
       Works with English, Roman Urdu, WhatsApp forwards, Classroom notices, quiz announcements, or class updates.
@@ -107,6 +107,14 @@
 </div>
 
 <script>
+// Arriving from the dashboard "Paste Text" button (#paste-text-box):
+// scroll the paste card into view and focus the textarea.
+if (window.location.hash === '#paste-text-box') {
+  const pasteBox = document.getElementById('paste-text-box');
+  const pasteArea = document.getElementById('paste-text');
+  if (pasteBox) pasteBox.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (pasteArea) setTimeout(() => pasteArea.focus(), 350);
+}
 const dropzone = document.getElementById('dropzone');
 const fileInput = document.getElementById('file-input');
 const fileInfo = document.getElementById('file-chosen-info');
