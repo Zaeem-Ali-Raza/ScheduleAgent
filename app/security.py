@@ -97,8 +97,38 @@ PDF_DANGEROUS_MARKERS = [
 # =============================================================================
 # 1. SENSITIVE DATA MASKING & HTML/XSS SANITIZATION
 # =============================================================================
+# One-time-code context keywords. A number is only masked when one of these
+# phrases introduces it (or it directly introduces one of these phrases), so
+# dates, times, room numbers, years and ordinary phone-ish numbers survive.
+_OTP_KEYWORD = (
+    r"(?:verification\s+code|security\s+code|confirmation\s+code|"
+    r"authentication\s+code|auth\s+code|access\s+code|login\s+code|"
+    r"sign[-\s]?in\s+code|one[-\s]?time\s+(?:password|passcode|code|pin)|"
+    r"two[-\s]?factor\s+code|2fa\s+code|tasdeeqi\s+code|"
+    r"otp|passcode|pin|"
+    # Generic "code" only in "your/the code ..." phrasing, and never for
+    # course/postal/zip/room/area/country codes.
+    r"(?<!course\s)(?<!postal\s)(?<!zip\s)(?<!room\s)(?<!area\s)"
+    r"(?<!country\s)(?:your|the|aapka|apka)\s+code|"
+    r"(?<!course\s)(?<!postal\s)(?<!zip\s)(?<!room\s)(?<!area\s)"
+    r"(?<!country\s)code(?=\s*(?:is|:|=)))"
+)
+# A code token: 4-8 digits (optionally spaced/hyphenated), or a short
+# alphanumeric token that contains at least one digit (e.g. AB12CD).
+_OTP_TOKEN = (
+    r"(?:\d(?:[ ]?\d){3,7}|\d{2,4}-\d{2,4}|"
+    r"(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{3,9})"
+)
+
+
 def mask_sensitive_text(text: str) -> str:
-    """Redacts API keys, bearer tokens, and passwords before logging or UI display."""
+    """Redacts API keys, bearer tokens, passwords and one-time codes.
+
+    OTP/verification codes are masked only in a code context (e.g.
+    "Your verification code is 482913", "OTP: 123456", "G-123456",
+    "482913 is your verification code"), never as bare numbers, so dates,
+    times, room numbers, years and phone numbers are left untouched.
+    """
     if not text:
         return ""
     masked = re.sub(r"AIza[0-9A-Za-z\-_]{20,}", "AIza[REDACTED]", text)
@@ -107,6 +137,25 @@ def mask_sensitive_text(text: str) -> str:
     masked = re.sub(
         r"((?:refresh_token|access_token|client_secret|password|pin)\s*[:=]\s*)['\"]?[^\s'\";,]{6,}['\"]?",
         r"\1[REDACTED]",
+        masked,
+        flags=re.IGNORECASE,
+    )
+    # Google-style prefixed code: "G-123456" (also after a keyword, below).
+    masked = re.sub(r"\b(G-)\d{6}\b", r"\1[REDACTED]", masked)
+    # "<keyword> [filler words] [is|:|=] <code>"
+    masked = re.sub(
+        r"(\b" + _OTP_KEYWORD +
+        r"(?:\s+(?:for|your|the|account|login|sign[-\s]?in|app|is|hai|yeh|ye)){0,5}?"
+        r"\s*(?:is|:|=|-|#)?\s*)['\"]?" + _OTP_TOKEN + r"['\"]?(?![\dA-Za-z])",
+        r"\1[REDACTED]",
+        masked,
+        flags=re.IGNORECASE,
+    )
+    # "<code> is your <keyword>" / "<code> - your OTP"
+    masked = re.sub(
+        r"(?<![\dA-Za-z])" + _OTP_TOKEN +
+        r"(\s*(?:-|–|—)?\s*(?:is\s+)?(?:your\s+|the\s+)?" + _OTP_KEYWORD + r"\b)",
+        r"[REDACTED]\1",
         masked,
         flags=re.IGNORECASE,
     )
@@ -142,6 +191,94 @@ def sanitize_html_strict(raw_html: str) -> str:
         flags=re.IGNORECASE,
     )
     return cleaned
+
+
+# Known HTML element names stripped from plain-text event fields. Unknown
+# angle-bracket text (e.g. "Quiz <Chapter 3>") is ordinary text, not markup,
+# and is preserved; templates still escape it on render.
+_EVENT_HTML_TAGS = (
+    "script|style|iframe|object|embed|applet|form|meta|link|base|svg|math|"
+    "template|noscript|title|textarea|img|a|div|span|p|br|hr|b|i|u|s|"
+    "strong|em|small|sub|sup|ul|ol|li|table|thead|tbody|tr|td|th|"
+    "h[1-6]|blockquote|pre|code|button|input|select|option|label|"
+    "video|audio|source|track|canvas|details|summary|dialog|body|html|head"
+)
+_EVENT_HANDLER_ATTRS = (
+    "error|click|dblclick|load|unload|mouseover|mouseout|mouseenter|"
+    "mouseleave|mousedown|mouseup|mousemove|focus|blur|submit|change|"
+    "input|keydown|keyup|keypress|contextmenu|animationstart|"
+    "animationend|transitionend|toggle|scroll|resize|drag|drop|paste|"
+    "copy|cut|wheel|touchstart|touchend|pointerdown|pointerup"
+)
+
+
+def sanitize_event_text(text: Optional[str], fallback: str = "") -> Optional[str]:
+    """Neutralize stored-XSS markup in a plain-text event field before saving.
+
+    Defence-in-depth for title/course/location/description: dangerous
+    elements (<script>, <svg>, <img onerror=...>), inline event-handler
+    attributes and javascript:/vbscript:/data:text/html URIs are stripped
+    so the payload never sits raw in the database or API JSON. The result
+    is still plain text (no HTML entities are stored), so the existing
+    template escaping keeps working without double-escaping, and ordinary
+    titles such as "Quiz <Chapter 3>" or "A & B meeting" pass through
+    unchanged. None/empty input is returned as-is; if sanitizing removes
+    everything, ``fallback`` is returned instead.
+    """
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        text = str(text)
+    if not text.strip():
+        return text
+    # Note: sanitize_html_strict is deliberately not reused here - it
+    # strips any "on<word>=" attribute, which would eat ordinary text
+    # such as "onset = 5" in a plain-text description.
+    cleaned = text
+    # Entity-encoded dangerous tags (&lt;script&gt;...) are markup in
+    # disguise; drop them rather than storing the encoded payload.
+    cleaned = re.sub(
+        r"&(?:lt|#0*60|#x0*3c);\s*/?\s*(?:" + _EVENT_HTML_TAGS + r")\b"
+        r"[\s\S]*?&(?:gt|#0*62|#x0*3e);",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Paired dangerous containers, removed with their contents.
+    cleaned = re.sub(
+        r"<(script|style|iframe|object|embed|applet|form|svg|math|"
+        r"template|noscript|textarea|title|video|audio|"
+        r"details|dialog|button|select)\b[^>]*>[\s\S]*?</\1\s*>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Any remaining known HTML tags (opening, closing, self-closing,
+    # unclosed script/img/svg/...). Unknown <...> text is kept.
+    cleaned = re.sub(
+        r"</?(?:" + _EVENT_HTML_TAGS + r")\b[^>]*>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Standalone event-handler attributes outside a tag, e.g. a description
+    # that is just: onerror=alert(1)
+    cleaned = re.sub(
+        r"\bon(?:" + _EVENT_HANDLER_ATTRS + r")\s*=\s*"
+        r"(?:(['\"])[\s\S]*?\1|[^\s>]+)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # Bare dangerous URI schemes.
+    cleaned = re.sub(
+        r"\b(?:javascript|vbscript|data\s*:\s*text/html)\s*:",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return cleaned if cleaned else fallback
 
 
 # =============================================================================
@@ -756,18 +893,24 @@ def import_encrypted_backup(db: Session, user: User, raw_bytes: bytes, passphras
         d_hash = item.get("dedupe_hash")
         if d_hash and d_hash in existing_hashes:
             continue
-        desc = item.get("description") or ""
+        # A backup file is untrusted input: sanitize text fields exactly
+        # like every other event-creation path (stored-XSS defence).
+        desc = sanitize_event_text(item.get("description") or "") or ""
         if desc and encrypt_at_rest:
             desc = encrypt_pii(desc, epoch=epoch)
         ev = ExtractedEvent(
             user_id=user.id,
-            title=item.get("title", "Restored Event"),
-            event_type=item.get("event_type", "notice"),
-            course=item.get("course"),
+            title=sanitize_event_text(
+                item.get("title") or "Restored Event", fallback="Restored Event"
+            ),
+            event_type=sanitize_event_text(
+                item.get("event_type") or "notice", fallback="notice"
+            ),
+            course=sanitize_event_text(item.get("course")),
             date=item.get("date", datetime.utcnow().strftime("%Y-%m-%d")),
             start_time=item.get("start_time"),
             end_time=item.get("end_time"),
-            location=item.get("location"),
+            location=sanitize_event_text(item.get("location")),
             description=desc,
             confidence=item.get("confidence", 0.8),
             priority=item.get("priority", "medium"),
