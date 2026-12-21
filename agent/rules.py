@@ -43,7 +43,23 @@ ROMAN_URDU_KEYWORDS = [
     "imtihan", "class hai", "lecture hai", "quiz hai", "meeting hai",
     "test hai", "paper hai", "jama karwana", "jama karwani",
     "assignment jama", "deadline hai", "mulaqat",
+    # "hy" spelling variants + study-related words: a live false negative
+    # ("30 December ko dopahar 2 baje library main group study hy") scored
+    # only 0.20 because none of these matched and the time bonus below was
+    # gated on a keyword match.
+    "class hy", "lecture hy", "quiz hy", "meeting hy", "test hy",
+    "paper hy", "imtihan hy", "study hy", "study hai", "group study",
+    "study", "parhai", "tayyari", "mulaqat hy", "mulaqat hai",
 ]
+
+# Venue words (English + Roman Urdu context). A named place together with a
+# date/time is a strong schedule signal even when no configured keyword
+# matches (e.g. the user's custom keyword list has no "study").
+LOCATION_REGEX = re.compile(
+    r'\b(library|lab|room\s*\d+|hall|auditorium|campus|university|college|'
+    r'school|office|classroom|venue|masjid|ground|cafe|cafeteria)\b',
+    re.IGNORECASE,
+)
 
 NEGATIVE_KEYWORDS = [
     "unsubscribe", "discount", "50% off", "sale", "promo code", "black friday",
@@ -159,15 +175,29 @@ class RelevanceFilter:
                 score += 0.25
                 explanations.append("Attachment contains structured schedule/timetable content: +0.25")
 
-        # 5. Date / Time Pattern Detection
+        # 5. Date / Time / Place Pattern Detection
+        # Structural signals score on their own, not only alongside a
+        # configured keyword: an explicit date + explicit time + a named
+        # place is a schedule notice in any language ("30 December ko
+        # dopahar 2 baje library main group study hy" = 0.20+0.10+0.10+0.10
+        # even with zero keyword matches). Spam penalties above and the
+        # negative-signal threshold below still keep promotions out, and a
+        # lone date or place (casual chat) stays under the threshold.
         has_date = bool(DATE_REGEX.search(full_text_lower))
         has_time = bool(TIME_REGEX.search(full_text_lower))
+        has_location = bool(LOCATION_REGEX.search(full_text_lower))
         if has_date:
             score += 0.20
             explanations.append("Explicit date/deadline temporal pattern detected: +0.20")
-        if has_time and matched_keywords:
+        if has_time:
             score += 0.10
-            explanations.append("Explicit time expression with schedule keyword: +0.10")
+            explanations.append("Explicit time expression detected: +0.10")
+        if has_date and has_time:
+            score += 0.10
+            explanations.append("Date and time together (schedule notice): +0.10")
+        if has_location and (has_date or has_time):
+            score += 0.10
+            explanations.append("Named venue with date/time: +0.10")
 
         # Final Decision (Threshold: 0.40)
         score = max(0.0, min(1.0, score))
