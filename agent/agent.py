@@ -14,6 +14,7 @@ from app.security import (
     record_security_incident,
     record_security_event,
     mask_sensitive_text,
+    sanitize_event_text,
 )
 from agent.perception import (
     PerceptionStage, PerceivedEmail, GoogleNotConnectedError, GmailFetchError,
@@ -131,7 +132,7 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     for email in perceptions:
         # Step 2A: Information Security Guard (Prompt Injection, Phishing & Spoofing)
         sec_report = scan_email_security(
-            subject=email.subject,
+            subject=mask_sensitive_text(email.subject),
             sender=email.sender,
             body_text=email.body_text,
             raw_html=getattr(email, "raw_html", ""),
@@ -144,7 +145,7 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
                 db=db,
                 user_id=user.id,
                 source_type="email",
-                source_ref=f"{email.message_id}: {email.subject[:80]}",
+                source_ref=f"{email.message_id}: {mask_sensitive_text(email.subject)[:80]}",
                 threat_type=sec_report.threat_type or "suspicious_email",
                 severity=sec_report.severity,
                 risk_score=sec_report.risk_score,
@@ -183,7 +184,7 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
             user_id=user.id,
             message_id=email.message_id,
             thread_id=email.thread_id,
-            subject=email.subject,
+            subject=mask_sensitive_text(email.subject),
             sender=email.sender,
             date=email.date,
             snippet=stored_snippet,
@@ -254,6 +255,13 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     )
 
     for cand, is_trusted_sender in extracted_candidates:
+        # Stored-XSS defence: email-derived text is sanitized before it
+        # is logged, deduped or saved (see sanitize_event_text).
+        cand.title = sanitize_event_text(cand.title, fallback="Untitled event")
+        cand.course = sanitize_event_text(cand.course)
+        cand.location = sanitize_event_text(cand.location)
+        cand.description = sanitize_event_text(cand.description)
+        cand.event_type = sanitize_event_text(cand.event_type, fallback="notice")
         d_hash = compute_dedupe_hash(cand.title, cand.date, cand.start_time or "", cand.course or "")
         if d_hash in existing_hashes:
             log_agent_stage(db, user.id, cycle_id, "utility", "info", f"Skipped duplicate event: '{cand.title}' on {cand.date}")
