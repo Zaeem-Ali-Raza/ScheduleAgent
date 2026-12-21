@@ -100,12 +100,14 @@
                 </form>
             </div>
 
+            {% if demo_mode %}
             <div class="demo-login-box">
                 <p class="demo-hint">Want a quick tour without signing up?</p>
                 <a href="/auth/demo-login" class="btn btn-outline btn-block">
                     <span>✨ Try Guest Preview</span>
                 </a>
             </div>
+            {% endif %}
         </div>
 
         <script>
