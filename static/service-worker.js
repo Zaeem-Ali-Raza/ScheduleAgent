@@ -1,7 +1,9 @@
-const CACHE_NAME = 'schedule-agent-v2';
+// ScheduleAgent service worker.
+// Only static assets are cached. Authenticated HTML pages (dashboard,
+// inbox, ...) are NEVER cached, so a shared device cannot resurrect the
+// previous user's pages after logout (S-11).
+const CACHE_NAME = 'schedule-agent-v3';
 const STATIC_ASSETS = [
-    '/',
-    '/dashboard',
     '/static/css/styles.css',
     '/static/js/app.js',
     '/static/js/calendar.js',
@@ -10,18 +12,19 @@ const STATIC_ASSETS = [
     '/static/icons/icon-512.png'
 ];
 
-// Install Event - Pre-cache core shell
+// Install Event - Pre-cache static shell only
 self.addEventListener('install', (event) => {
     event.waitUntil(
         caches.open(CACHE_NAME).then((cache) => {
-            console.log('[SW] Pre-caching offline shell');
+            console.log('[SW] Pre-caching static assets');
             return cache.addAll(STATIC_ASSETS).catch(err => console.log('[SW] Cache addAll notice:', err));
         })
     );
     self.skipWaiting();
 });
 
-// Activate Event - Clean old caches
+// Activate Event - Clean old caches (including v2 caches that may hold
+// authenticated pages)
 self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys().then((keys) => {
@@ -33,18 +36,32 @@ self.addEventListener('activate', (event) => {
     self.clients.claim();
 });
 
-// Fetch Event - Network first with cache fallback
+// Allow the page to wipe caches on logout: navigator.serviceWorker.controller
+// .postMessage({ type: 'CLEAR_CACHES' })
+self.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'CLEAR_CACHES') {
+        event.waitUntil(
+            caches.keys().then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+        );
+    }
+});
+
+// Fetch Event - static assets: network first with cache fallback.
+// Everything else (pages, API, auth): network only, never cached.
 self.addEventListener('fetch', (event) => {
-    // Only handle GET requests
     if (event.request.method !== 'GET') return;
-    // Don't cache dynamic API requests
-    if (event.request.url.includes('/api/') || event.request.url.includes('/auth/')) return;
+
+    const url = new URL(event.request.url);
+    const isStatic = url.origin === self.location.origin && url.pathname.startsWith('/static/');
+    if (!isStatic) return; // let the browser do a normal network fetch
 
     event.respondWith(
         fetch(event.request)
             .then((response) => {
-                const clone = response.clone();
-                caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+                if (response && response.ok) {
+                    const clone = response.clone();
+                    caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+                }
                 return response;
             })
             .catch(() => caches.match(event.request))
