@@ -25,6 +25,9 @@
                 <div class="clash-tag">Event 1 {% if e1 and e1.event_type in ['exam', 'quiz'] %}(Fixed {{ e1.event_type|capitalize }}){% endif %}</div>
                 <h4>{{ e1.title if e1 else 'Event 1' }}</h4>
                 <p>⏰ {{ e1.start_time|fmt12 if e1 and e1.start_time else '' }}{% if e1 and e1.end_time %} - {{ e1.end_time|fmt12 }}{% endif %} {% if e1 and e1.location %}• 📍 {{ e1.location }}{% endif %}</p>
+                {% if e1 %}
+                <button class="btn btn-sm btn-danger" data-event-id="{{ e1.id }}" data-event-title="{{ e1.title }}" onclick="removeConflictEvent(this)">🗑️ Remove this event</button>
+                {% endif %}
             </div>
             <div class="clash-vs">⚡ CLASH ⚡</div>
             <div class="clash-item">
@@ -32,6 +35,9 @@
                 <div class="clash-tag">Event 2 {% if e2 and e2.event_type in ['exam', 'quiz'] %}(Fixed {{ e2.event_type|capitalize }}){% endif %}</div>
                 <h4>{{ e2.title if e2 else 'Event 2' }}</h4>
                 <p>⏰ {{ e2.start_time|fmt12 if e2 and e2.start_time else '' }}{% if e2 and e2.end_time %} - {{ e2.end_time|fmt12 }}{% endif %} {% if e2 and e2.location %}• 📍 {{ e2.location }}{% endif %}</p>
+                {% if e2 %}
+                <button class="btn btn-sm btn-danger" data-event-id="{{ e2.id }}" data-event-title="{{ e2.title }}" onclick="removeConflictEvent(this)">🗑️ Remove this event</button>
+                {% endif %}
             </div>
         </div>
 
@@ -66,6 +72,9 @@
             <button class="btn btn-sm btn-outline" onclick="ignoreConflict({{ c.id }})">
                 Ignore Conflict (Allow Overlap)
             </button>
+            {% if e1 and e2 %}
+            <button class="btn btn-sm btn-danger" data-event1-id="{{ e1.id }}" data-event1-title="{{ e1.title }}" data-event2-id="{{ e2.id }}" data-event2-title="{{ e2.title }}" onclick="removeBothConflictEvents(this)">🗑️ Remove both events</button>
+            {% endif %}
         </div>
     </div>
     {% endfor %}
@@ -107,6 +116,46 @@ async function applyResolution(conflictId, targetEventId, newDate, newStart, new
         }
     } catch (e) {
         showToast(e.message, 'error');
+    }
+}
+
+async function deleteEventById(eventId) {
+    const resp = await fetch(`/api/events/${eventId}`, { method: 'DELETE' });
+    if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.detail || `Failed to remove event (${resp.status})`);
+    }
+    return resp.json().catch(() => ({}));
+}
+
+async function removeConflictEvent(btn) {
+    const eventId = btn.dataset.eventId;
+    const title = btn.dataset.eventTitle || 'this event';
+    if (!confirm(`Remove "${title}" from ScheduleAgent and Google Calendar (if synced)? This cannot be undone.`)) return;
+    btn.disabled = true;
+    try {
+        await deleteEventById(eventId);
+        showToast(`Removed "${title}". Reloading conflicts...`, 'success');
+        setTimeout(() => window.location.reload(), 700);
+    } catch (e) {
+        btn.disabled = false;
+        showToast(e.message || 'Failed to remove event', 'error');
+    }
+}
+
+async function removeBothConflictEvents(btn) {
+    const title1 = btn.dataset.event1Title || 'Event 1';
+    const title2 = btn.dataset.event2Title || 'Event 2';
+    if (!confirm(`Remove BOTH events?\n\n1. "${title1}"\n2. "${title2}"\n\nThey will also be removed from Google Calendar if synced. This cannot be undone.`)) return;
+    btn.disabled = true;
+    try {
+        await deleteEventById(btn.dataset.event1Id);
+        await deleteEventById(btn.dataset.event2Id);
+        showToast('Both events removed. Reloading conflicts...', 'success');
+        setTimeout(() => window.location.reload(), 700);
+    } catch (e) {
+        btn.disabled = false;
+        showToast(e.message || 'Failed to remove both events', 'error');
     }
 }
 
