@@ -188,3 +188,51 @@ async def test_extract_text_and_upload_endpoints():
         assert r_up.status_code == 200
         up_data = r_up.json()
         assert up_data["events_count"] >= 1
+
+
+@pytest.mark.anyio
+async def test_email_password_auth_and_ics_export():
+    import re
+    import uuid
+    transport = httpx.ASGITransport(app=app)
+    test_email = f"student_{uuid.uuid4().hex[:8]}@example.com"
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000", follow_redirects=True) as client:
+        land = await client.get("/")
+        assert land.status_code == 200
+        csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', land.text).group(1)
+
+        # Register new free personal account
+        reg = await client.post(
+            "/auth/register",
+            data={"name": "Test Student", "email": test_email, "password": "secret123", "csrf_token": csrf},
+        )
+        assert reg.status_code == 200
+        assert "/dashboard" in str(reg.url)
+
+        # Logout and log back in with password
+        await client.get("/auth/logout")
+        land2 = await client.get("/")
+        csrf2 = re.search(r'<meta name="csrf-token" content="([^"]+)"', land2.text).group(1)
+        login_res = await client.post(
+            "/auth/password-login",
+            data={"email": test_email, "password": "secret123", "csrf_token": csrf2},
+        )
+        assert login_res.status_code == 200
+        assert "/dashboard" in str(login_res.url)
+
+        dash_csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', login_res.text).group(1)
+        r_ev = await client.post(
+            "/api/events",
+            headers={"X-CSRF-Token": dash_csrf},
+            json={"title": "ICS Export Quiz", "date": "2026-12-30", "start_time": "09:30", "event_type": "quiz"},
+        )
+        assert r_ev.status_code == 200
+
+        ics_res = await client.get("/api/events/export.ics")
+        assert ics_res.status_code == 200
+        assert "BEGIN:VCALENDAR" in ics_res.text
+        assert "ICS Export Quiz" in ics_res.text
+
+        # Clean up test user cleanly via /auth/disconnect
+        del_res = await client.post("/auth/disconnect", data={"csrf_token": dash_csrf})
+        assert del_res.status_code == 200

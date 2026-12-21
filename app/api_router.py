@@ -283,6 +283,83 @@ def list_events(
     ]
 
 
+def _escape_ics(value: str) -> str:
+    return (value or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+
+@router.get("/events/export.ics")
+def export_events_ics(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Exports the user's schedule events as an RFC 5545 .ics calendar file for Google/Apple/Outlook."""
+    events = db.query(ExtractedEvent).filter(
+        ExtractedEvent.user_id == user.id,
+        ExtractedEvent.status.in_(["pending", "approved", "added", "conflict"]),
+    ).order_by(ExtractedEvent.date.asc(), ExtractedEvent.start_time.asc()).all()
+
+    tz_name = (user.settings.timezone if user.settings else "Asia/Karachi") or "Asia/Karachi"
+    epoch = (user.settings.encryption_key_epoch if user.settings else 1) or 1
+    rem1 = int(user.settings.reminder_minutes_1 or 1440) if user.settings else 1440
+    rem2 = int(user.settings.reminder_minutes_2 or 60) if user.settings else 60
+
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//ScheduleAgent//AI Calendar Assistant//EN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        f"X-WR-CALNAME:ScheduleAgent ({user.email})",
+        f"X-WR-TIMEZONE:{tz_name}",
+    ]
+
+    for ev in events:
+        if not ev.date or len(ev.date) < 10:
+            continue
+        date_compact = ev.date.replace("-", "")
+        lines.append("BEGIN:VEVENT")
+        lines.append(f"UID:scheduleagent-{ev.id}-{date_compact}@scheduleagent.app")
+        lines.append(f"SUMMARY:{_escape_ics(ev.title)}")
+        if ev.start_time and ":" in ev.start_time:
+            sh, sm = map(int, ev.start_time.split(":")[:2])
+            if ev.end_time and ":" in ev.end_time:
+                eh, em = map(int, ev.end_time.split(":")[:2])
+            else:
+                end_tot = sh * 60 + sm + 60
+                eh, em = (end_tot // 60) % 24, end_tot % 60
+            lines.append(f"DTSTART;TZID={tz_name}:{date_compact}T{sh:02d}{sm:02d}00")
+            if ev.end_time is None and (sh * 60 + sm + 60) >= 1440:
+                next_d = (datetime.strptime(ev.date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y%m%d")
+                lines.append(f"DTEND;TZID={tz_name}:{next_d}T{eh:02d}{em:02d}00")
+            else:
+                lines.append(f"DTEND;TZID={tz_name}:{date_compact}T{eh:02d}{em:02d}00")
+        else:
+            next_d = (datetime.strptime(ev.date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y%m%d")
+            lines.append(f"DTSTART;VALUE=DATE:{date_compact}")
+            lines.append(f"DTEND;VALUE=DATE:{next_d}")
+
+        if ev.location:
+            lines.append(f"LOCATION:{_escape_ics(ev.location)}")
+        desc = decrypt_pii(ev.description or "", epoch=epoch)
+        if desc:
+            lines.append(f"DESCRIPTION:{_escape_ics(desc)}")
+        for mins in (rem1, rem2):
+            if mins > 0:
+                lines.extend([
+                    "BEGIN:VALARM",
+                    "ACTION:DISPLAY",
+                    f"DESCRIPTION:Reminder: {_escape_ics(ev.title)}",
+                    f"TRIGGER:-PT{mins}M",
+                    "END:VALARM",
+                ])
+        lines.append("END:VEVENT")
+
+    lines.append("END:VCALENDAR")
+    ics_body = "\r\n".join(lines) + "\r\n"
+    return Response(
+        content=ics_body,
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="scheduleagent-events.ics"'},
+    )
+
+
 @router.post("/events")
 def create_event(
     req: EventUpdateRequest,

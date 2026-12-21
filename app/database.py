@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, text, inspect
 from sqlalchemy.orm import declarative_base, sessionmaker
 from app.config import DATABASE_URL
 
@@ -23,26 +23,32 @@ Base = declarative_base()
 
 
 def ensure_sqlite_migrations():
-    """Safely adds new security columns to existing SQLite tables if missing."""
-    if "sqlite" not in DATABASE_URL:
-        return
-    new_settings_cols = {
-        "pin_hash": "VARCHAR(255)",
-        "totp_secret_enc": "TEXT",
-        "totp_enabled": "BOOLEAN DEFAULT 0",
-        "encrypt_pii_at_rest": "BOOLEAN DEFAULT 1",
-        "strict_prompt_guard": "BOOLEAN DEFAULT 1",
-        "session_timeout_minutes": "INTEGER DEFAULT 120",
-        "encryption_key_epoch": "INTEGER DEFAULT 1",
+    """Safely adds newly introduced columns to existing SQLite or PostgreSQL tables if missing."""
+    is_sqlite = "sqlite" in DATABASE_URL
+    migrations = {
+        "users": {
+            "password_hash": "VARCHAR(255)",
+        },
+        "settings": {
+            "pin_hash": "VARCHAR(255)",
+            "totp_secret_enc": "TEXT",
+            "totp_enabled": "BOOLEAN DEFAULT 0" if is_sqlite else "BOOLEAN DEFAULT FALSE",
+            "encrypt_pii_at_rest": "BOOLEAN DEFAULT 1" if is_sqlite else "BOOLEAN DEFAULT TRUE",
+            "strict_prompt_guard": "BOOLEAN DEFAULT 1" if is_sqlite else "BOOLEAN DEFAULT TRUE",
+            "session_timeout_minutes": "INTEGER DEFAULT 120",
+            "encryption_key_epoch": "INTEGER DEFAULT 1",
+        },
     }
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
     with engine.begin() as conn:
-        rows = conn.execute(text("PRAGMA table_info(settings)")).fetchall()
-        if not rows:
-            return
-        existing = {row[1] for row in rows}
-        for col_name, col_def in new_settings_cols.items():
-            if col_name not in existing:
-                conn.execute(text(f"ALTER TABLE settings ADD COLUMN {col_name} {col_def}"))
+        for table_name, cols in migrations.items():
+            if table_name not in existing_tables:
+                continue
+            existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
+            for col_name, col_def in cols.items():
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
 
 
 def get_db():

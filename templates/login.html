@@ -64,16 +64,69 @@
                     <path fill="#FBBC05" d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.99 0 12s.45 3.82 1.25 5.42l4.03-3.15z"/>
                     <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.34 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"/>
                 </svg>
-                <span>Sign in with Google</span>
+                <span>Sign in with Google (Auto Gmail + Calendar)</span>
             </a>
 
+            <!-- Universal Free Email & Password Account (Works for Everyone Immediately) -->
+            <div class="demo-login-box" style="text-align: left;">
+                <div style="display: flex; gap: 0.5rem; margin-bottom: 0.75rem;">
+                    <button type="button" id="tab-signin-btn" class="btn btn-sm btn-primary" style="flex: 1;" onclick="switchAuthTab('signin')">🔐 Email Sign In</button>
+                    <button type="button" id="tab-register-btn" class="btn btn-sm btn-outline" style="flex: 1;" onclick="switchAuthTab('register')">✨ Create Free Account</button>
+                </div>
+
+                <form id="email-signin-form" action="/auth/password-login" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token or '' }}">
+                    <div class="form-group" style="margin-bottom: 0.55rem;">
+                        <input type="email" name="email" class="form-control" required placeholder="Your email address">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0.7rem;">
+                        <input type="password" name="password" class="form-control" required minlength="6" placeholder="Password">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-block">Sign In to My Schedule</button>
+                </form>
+
+                <form id="email-register-form" action="/auth/register" method="POST" style="display: none;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token or '' }}">
+                    <div class="form-group" style="margin-bottom: 0.55rem;">
+                        <input type="text" name="name" class="form-control" required placeholder="Your full name">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0.55rem;">
+                        <input type="email" name="email" class="form-control" required placeholder="Your email address">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0.7rem;">
+                        <input type="password" name="password" class="form-control" required minlength="6" placeholder="Create password (min 6 chars)">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-block">Create Free Personal Account</button>
+                </form>
+            </div>
+
             <div class="demo-login-box">
-                <p class="demo-hint">Want to explore before connecting Gmail?</p>
+                <p class="demo-hint">Want a quick tour without signing up?</p>
                 <a href="/auth/demo-login" class="btn btn-outline btn-block">
                     <span>✨ Try Guest Preview</span>
                 </a>
             </div>
         </div>
+
+        <script>
+        function switchAuthTab(tab) {
+            const signInForm = document.getElementById('email-signin-form');
+            const regForm = document.getElementById('email-register-form');
+            const signInBtn = document.getElementById('tab-signin-btn');
+            const regBtn = document.getElementById('tab-register-btn');
+            if (tab === 'register') {
+                signInForm.style.display = 'none';
+                regForm.style.display = 'block';
+                regBtn.className = 'btn btn-sm btn-primary';
+                signInBtn.className = 'btn btn-sm btn-outline';
+            } else {
+                signInForm.style.display = 'block';
+                regForm.style.display = 'none';
+                signInBtn.className = 'btn btn-sm btn-primary';
+                regBtn.className = 'btn btn-sm btn-outline';
+            }
+        }
+        </script>
 
         <div class="auth-footer">
             <p class="privacy-note">

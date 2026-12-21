@@ -1,7 +1,7 @@
 import os
 from datetime import datetime
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from fastapi import APIRouter, Request, Depends, Form, HTTPException, status
 from fastapi.responses import RedirectResponse, JSONResponse
 from sqlalchemy.orm import Session
@@ -14,7 +14,10 @@ from app.config import (
 from app.database import get_db
 from app.models import User, OAuthToken, UserSettings, AgentLog, UserSession
 from app.auth import get_oauth_flow, get_current_user
-from app.security import register_user_session, record_security_event, verify_csrf_token
+from app.security import (
+    register_user_session, record_security_event, verify_csrf_token,
+    hash_password, verify_password
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -51,6 +54,9 @@ def callback(request: Request, db: Session = Depends(get_db)):
     error = request.query_params.get("error")
 
     if error:
+        if error == "access_denied":
+            msg = "Google OAuth access denied (app is in Testing mode or access was declined). You can create a free account with Email & Password below!"
+            return RedirectResponse(f"/?error={quote(msg)}")
         return RedirectResponse(f"/?error={quote(f'Google OAuth Error: {error}')}")
 
     if not code:
@@ -213,5 +219,88 @@ def demo_login(request: Request, db: Session = Depends(get_db)):
     request.session["user_name"] = user.name
     register_user_session(db, user, request)
     record_security_event(db, user.id, "auth_login", "info", {"method": "guest_preview"}, request=request)
+
+    return RedirectResponse("/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/register")
+def register_account(
+    request: Request,
+    name: str = Form(...),
+    email: str = Form(...),
+    password: str = Form(...),
+    csrf_token: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db)
+):
+    """Creates a free personal ScheduleAgent account using Email & Password (zero Google Cloud whitelist required)."""
+    import re
+    verify_csrf_token(request, csrf_token)
+
+    clean_email = (email or "").strip().lower()
+    clean_name = (name or "").strip()[:120] or clean_email.split("@")[0]
+
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
+        return RedirectResponse("/?error=Please%20enter%20a%20valid%20email%20address.", status_code=status.HTTP_303_SEE_OTHER)
+
+    if len(password or "") < 6:
+        return RedirectResponse("/?error=Password%20must%20be%20at%20least%206%20characters.", status_code=status.HTTP_303_SEE_OTHER)
+
+    existing = db.query(User).filter(User.email == clean_email).first()
+    if existing:
+        if existing.password_hash:
+            return RedirectResponse("/?error=An%20account%20with%20this%20email%20already%20exists.%20Please%20sign%20in.", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse("/?error=This%20email%20uses%20Google%20Sign-In.%20Please%20click%20Sign%20in%20with%20Google.", status_code=status.HTTP_303_SEE_OTHER)
+
+    avatar = f"https://ui-avatars.com/api/?name={quote(clean_name)}&background=2563eb&color=fff"
+    user = User(
+        email=clean_email,
+        name=clean_name,
+        avatar_url=avatar,
+        password_hash=hash_password(password),
+    )
+    db.add(user)
+    db.flush()
+
+    settings = UserSettings(user_id=user.id)
+    db.add(settings)
+    db.add(AgentLog(
+        user_id=user.id,
+        stage="perception",
+        level="info",
+        message=f"Free personal account created for {clean_email}."
+    ))
+    db.commit()
+
+    request.session["user_id"] = user.id
+    request.session["user_email"] = user.email
+    request.session["user_name"] = user.name
+    register_user_session(db, user, request)
+    record_security_event(db, user.id, "auth_register", "info", {"method": "email_password", "email": clean_email}, request=request)
+
+    return RedirectResponse("/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/password-login")
+def password_login(
+    request: Request,
+    email: str = Form(...),
+    password: str = Form(...),
+    csrf_token: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db)
+):
+    """Authenticates a user with their free Email & Password account."""
+    verify_csrf_token(request, csrf_token)
+
+    clean_email = (email or "").strip().lower()
+    user = db.query(User).filter(User.email == clean_email).first()
+    if not user or not user.password_hash or not verify_password(password or "", user.password_hash):
+        record_security_event(db, user.id if user else None, "auth_login_failed", "warning", {"email": clean_email[:80]}, request=request)
+        return RedirectResponse("/?error=Invalid%20email%20or%20password.", status_code=status.HTTP_303_SEE_OTHER)
+
+    request.session["user_id"] = user.id
+    request.session["user_email"] = user.email
+    request.session["user_name"] = user.name
+    register_user_session(db, user, request)
+    record_security_event(db, user.id, "auth_login", "info", {"method": "email_password", "email": clean_email}, request=request)
 
     return RedirectResponse("/dashboard", status_code=status.HTTP_303_SEE_OTHER)

@@ -537,7 +537,7 @@ def record_security_incident(
 # 5. PIN HASHING & RFC 6238 TOTP (2FA)
 # =============================================================================
 def hash_pin(pin: str) -> str:
-    """Hashes a 4-8 digit security PIN with PBKDF2-HMAC-SHA256 (200k iterations)."""
+    """Hashes a 4-8 digit security PIN (or account password) with PBKDF2-HMAC-SHA256 (200k iterations)."""
     salt = secrets.token_bytes(16)
     dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, 200_000)
     return f"pbkdf2_sha256$200000${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
@@ -556,6 +556,16 @@ def verify_pin(pin: str, stored_hash: Optional[str]) -> bool:
         return hmac.compare_digest(candidate_dk, expected_dk)
     except Exception:
         return False
+
+
+def hash_password(password: str) -> str:
+    """Hashes a user account password with PBKDF2-HMAC-SHA256."""
+    return hash_pin(password)
+
+
+def verify_password(password: str, stored_hash: Optional[str]) -> bool:
+    """Constant-time verification of a user password against its PBKDF2 hash."""
+    return verify_pin(password, stored_hash)
 
 
 def generate_totp_secret() -> str:
