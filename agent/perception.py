@@ -104,6 +104,11 @@ class PerceivedAttachment:
     # scanned PDF could not be OCR'd locally (no Tesseract in production).
     # Each entry is (mime_type, image_bytes). Never persisted or logged.
     vision_images: List[Tuple[str, bytes]] = field(default_factory=list)
+    # Large multi-class document handling: user-facing warning (e.g. class
+    # code needed), the class that was selected, and 1-based page numbers.
+    warning: str = ""
+    target_class: str = ""
+    selected_pages: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -117,6 +122,7 @@ class PerceivedEmail:
     body_text: str
     attachments: List[PerceivedAttachment] = field(default_factory=list)
     raw_html: str = ""
+    target_class: str = ""
 
 
 def clean_html_to_text(raw_html: str) -> str:
@@ -138,7 +144,38 @@ def clean_html_to_text(raw_html: str) -> str:
     return '\n'.join(lines)
 
 
-def render_pdf_pages_to_vision_images(doc) -> List[Tuple[str, bytes]]:
+# Class/section codes as printed on university timetables, e.g.
+# BCS-SP25-4B, BSE-SP25-4, MBA-SP25-4. Used to pick one class's page out
+# of a large all-classes timetable PDF instead of feeding every page to AI.
+CLASS_CODE_RE = re.compile(r"\b[A-Za-z]{2,6}\s*-\s*[A-Za-z]{2}\d{2}\s*-\s*\d[A-Za-z]?\b")
+LARGE_PDF_MIN_PAGES = 6
+LARGE_PDF_MIN_CLASS_CODES = 3
+
+
+def normalize_class_code(value: Optional[str]) -> str:
+    """' bcs - sp25 - 4b ' -> 'BCS-SP25-4B' (empty string if none)."""
+    if not value:
+        return ""
+    return re.sub(r"\s*-\s*", "-", str(value).strip()).upper()
+
+
+def detect_class_code(text: Optional[str]) -> str:
+    """First timetable class code in a subject/hint, normalized, or ''."""
+    m = CLASS_CODE_RE.search(text or "")
+    return normalize_class_code(m.group(0)) if m else ""
+
+
+@dataclass
+class DocumentExtraction:
+    text: str = ""
+    status: str = "empty"
+    vision_images: List[Tuple[str, bytes]] = field(default_factory=list)
+    warning: str = ""
+    target_class: str = ""
+    selected_pages: List[int] = field(default_factory=list)
+
+
+def render_pdf_pages_to_vision_images(doc, page_numbers=None) -> List[Tuple[str, bytes]]:
     """Render scanned-PDF pages to PNG bytes for the Gemini Vision fallback.
 
     Bounded by VISION_MAX_PAGES / per-image / total byte caps so a huge
@@ -149,10 +186,13 @@ def render_pdf_pages_to_vision_images(doc) -> List[Tuple[str, bytes]]:
     images: List[Tuple[str, bytes]] = []
     total = 0
     try:
-        page_count = min(len(doc), VISION_MAX_PAGES)
+        if page_numbers is None:
+            pages = list(range(min(len(doc), VISION_MAX_PAGES)))
+        else:
+            pages = [n for n in page_numbers if 0 <= n < len(doc)][:VISION_MAX_PAGES]
     except Exception:
         return images
-    for page_num in range(page_count):
+    for page_num in pages:
         png = b""
         for dpi in (VISION_RENDER_DPI, VISION_FALLBACK_DPI):
             try:
@@ -172,9 +212,10 @@ def render_pdf_pages_to_vision_images(doc) -> List[Tuple[str, bytes]]:
     return images
 
 
-def extract_text_and_vision_images(
-    file_path: str, content_type: str = ""
-) -> Tuple[str, str, List[Tuple[str, bytes]]]:
+def extract_document(
+    file_path: str, content_type: str = "",
+    target_class: Optional[str] = None, hint_text: str = "",
+) -> DocumentExtraction:
     """
     Extracts text from a document and reports how extraction went (B-09).
 
@@ -196,7 +237,7 @@ def extract_text_and_vision_images(
     """
     path = Path(file_path)
     if not path.exists():
-        return "", "empty", []
+        return DocumentExtraction()
 
     suffix = path.suffix.lower()
     ctype = (content_type or "").lower()
@@ -206,14 +247,53 @@ def extract_text_and_vision_images(
         doc = None
         try:
             doc = pymupdf.open(str(path))
-            full_text = ""
-            for page in doc:
-                page_text = page.get_text() or ""
-                full_text += page_text + "\n"
+            pages_text = [(page.get_text() or "") for page in doc]
+            full_text = "\n".join(
+                f"[PAGE {i + 1}]\n{t}" for i, t in enumerate(pages_text)
+            )
 
             # Check if text is sufficient or if it's a scanned PDF
-            if len(full_text.strip()) > 40:
-                return full_text.strip(), "ok", []
+            # (measure raw page text, not the [PAGE n] markers)
+            if len("".join(pages_text).strip()) > 40:
+                wanted = normalize_class_code(target_class) or detect_class_code(hint_text)
+                if wanted:
+                    hits = [
+                        i for i, t in enumerate(pages_text)
+                        if wanted in normalize_class_code(t.replace("\n", " "))
+                        or wanted.replace("-", "") in re.sub(r"[^A-Z0-9]", "", t.upper())
+                    ]
+                    if hits:
+                        selected = "\n".join(
+                            f"[PAGE {i + 1} - {wanted}]\n{pages_text[i]}" for i in hits
+                        ).strip()
+                        # Also render the page: timetable meaning lives in
+                        # the grid layout, exactly like the photo upload
+                        # that already works. Text alone scrambles cells.
+                        images = render_pdf_pages_to_vision_images(doc, hits)
+                        return DocumentExtraction(
+                            text=selected, status="ok", vision_images=images,
+                            target_class=wanted,
+                            selected_pages=[i + 1 for i in hits],
+                        )
+                    return DocumentExtraction(
+                        text="", status="empty", target_class=wanted,
+                        warning=(
+                            f"Class {wanted} was not found in this PDF. "
+                            "Check the class code (for example BCS-SP25-4B) "
+                            "and upload again."
+                        ),
+                    )
+                codes = {normalize_class_code(m) for t in pages_text for m in CLASS_CODE_RE.findall(t)}
+                if len(doc) >= LARGE_PDF_MIN_PAGES and len(codes) >= LARGE_PDF_MIN_CLASS_CODES:
+                    return DocumentExtraction(
+                        text="", status="empty",
+                        warning=(
+                            f"This PDF has {len(doc)} pages with many classes. "
+                            "Please enter your class/section (for example "
+                            "BCS-SP25-4B) so only your timetable page is read."
+                        ),
+                    )
+                return DocumentExtraction(text=full_text.strip(), status="ok")
 
             # Scanned PDF: OCR (or Gemini Vision) is required to read it.
             if not tesseract_available():
@@ -225,7 +305,7 @@ def extract_text_and_vision_images(
                     )
                 else:
                     print(f"[PERCEPTION OCR] Tesseract unavailable; cannot OCR scanned PDF {path.name}.")
-                return full_text.strip(), "unavailable", images
+                return DocumentExtraction(text=full_text.strip(), status="unavailable", vision_images=images)
 
             print(f"[PERCEPTION OCR] Scanned PDF detected at {path.name}, running Tesseract OCR...")
             ocr_text = []
@@ -239,19 +319,20 @@ def extract_text_and_vision_images(
                 finally:
                     if temp_img_path.exists():
                         os.remove(temp_img_path)
-            text = "\n".join(ocr_text).strip() or full_text.strip()
+            marked = "\n".join(f"[PAGE {i + 1}]\n{t}" for i, t in enumerate(ocr_text))
+            text = marked.strip() or full_text.strip()
             if text:
-                return text, "ok", []
+                return DocumentExtraction(text=text, status="ok")
             # OCR ran but read nothing: let Gemini Vision try the pages.
-            return "", "empty", render_pdf_pages_to_vision_images(doc)
+            return DocumentExtraction(status="empty", vision_images=render_pdf_pages_to_vision_images(doc))
 
         except pytesseract.TesseractNotFoundError:
             print(f"[PERCEPTION OCR] Tesseract binary not found for PDF {path.name}.")
             images = render_pdf_pages_to_vision_images(doc) if doc is not None else []
-            return "", "unavailable", images
+            return DocumentExtraction(status="unavailable", vision_images=images)
         except Exception as e:
             print(f"[PERCEPTION ERROR] Failed reading PDF {path.name}: {type(e).__name__}")
-            return "", "failed", []
+            return DocumentExtraction(status="failed")
         finally:
             if doc is not None:
                 try:
@@ -263,31 +344,40 @@ def extract_text_and_vision_images(
     elif suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp") or "image" in ctype:
         if not tesseract_available():
             print(f"[PERCEPTION OCR] Tesseract unavailable; cannot OCR image {path.name}.")
-            return "", "unavailable", []
+            return DocumentExtraction(status="unavailable")
         try:
             with Image.open(str(path)) as img:
                 # Convert RGBA/P to RGB for clean OCR
                 if img.mode in ("RGBA", "P"):
                     img = img.convert("RGB")
                 text = pytesseract.image_to_string(img).strip()
-            return text, ("ok" if text else "empty"), []
+            return DocumentExtraction(text=text, status=("ok" if text else "empty"))
         except pytesseract.TesseractNotFoundError:
             print(f"[PERCEPTION OCR] Tesseract binary not found for image {path.name}.")
-            return "", "unavailable", []
+            return DocumentExtraction(status="unavailable")
         except Exception as e:
             print(f"[PERCEPTION ERROR] OCR failed for image {path.name}: {type(e).__name__}")
-            return "", "failed", []
+            return DocumentExtraction(status="failed")
 
     # 3. Plain text files
     elif suffix in (".txt", ".csv"):
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
-            return text, ("ok" if text.strip() else "empty"), []
+            return DocumentExtraction(text=text, status=("ok" if text.strip() else "empty"))
         except Exception as e:
             print(f"[PERCEPTION ERROR] Failed reading text file {path.name}: {type(e).__name__}")
-            return "", "failed", []
+            return DocumentExtraction(status="failed")
 
-    return "", "empty", []
+    return DocumentExtraction()
+
+
+def extract_text_and_vision_images(
+    file_path: str, content_type: str = "",
+    target_class: Optional[str] = None, hint_text: str = "",
+) -> Tuple[str, str, List[Tuple[str, bytes]]]:
+    """Backward-compatible wrapper around extract_document()."""
+    r = extract_document(file_path, content_type, target_class=target_class, hint_text=hint_text)
+    return r.text, r.status, r.vision_images
 
 
 def extract_text_from_file_with_status(
@@ -417,7 +507,7 @@ class PerceptionStage:
         # Extract text body (plus raw HTML for security scanning) and download attachments
         raw_html_parts: List[str] = []
         body_text = self._extract_body_text(payload, raw_html_collector=raw_html_parts)
-        attachments = self._download_attachments(service, msg_id, payload)
+        attachments = self._download_attachments(service, msg_id, payload, hint_text=f"{subject} {body_text[:500]}")
 
         return PerceivedEmail(
             message_id=msg_id,
@@ -480,7 +570,7 @@ class PerceptionStage:
             return "\n\n".join(html_texts)
         return ""
 
-    def _download_attachments(self, service, msg_id: str, payload: dict) -> List[PerceivedAttachment]:
+    def _download_attachments(self, service, msg_id: str, payload: dict, hint_text: str = "") -> List[PerceivedAttachment]:
         """Downloads attachments (PDF, images) and performs PyMuPDF/OCR text extraction."""
         attachments_list: List[PerceivedAttachment] = []
 
@@ -520,8 +610,11 @@ class PerceptionStage:
                         # Scanned PDFs also yield rendered page images so the
                         # extractor can use Gemini Vision where Tesseract is
                         # unavailable (production).
-                        extracted_text, ocr_status, vision_images = extract_text_and_vision_images(
-                            str(save_path), mime_type
+                        doc_result = extract_document(
+                            str(save_path), mime_type, hint_text=hint_text
+                        )
+                        extracted_text, ocr_status, vision_images = (
+                            doc_result.text, doc_result.status, doc_result.vision_images
                         )
                         if ocr_status in ("unavailable", "failed"):
                             if vision_images and gemini_vision_configured():
@@ -545,7 +638,10 @@ class PerceptionStage:
                             file_size=len(file_bytes),
                             extracted_text=extracted_text,
                             ocr_status=ocr_status,
-                            vision_images=vision_images
+                            vision_images=vision_images,
+                            warning=doc_result.warning,
+                            target_class=doc_result.target_class,
+                            selected_pages=doc_result.selected_pages,
                         )
                         attachments_list.append(perceived_att)
                     except Exception as e:
@@ -602,9 +698,11 @@ class PerceptionStage:
                 if file_full.exists():
                     file_size = file_full.stat().st_size
                     # Perform PyMuPDF / OCR extraction (+ vision fallback pages)
-                    extracted_text, ocr_status, vision_images = extract_text_and_vision_images(
-                        str(file_full), content_type
+                    _doc = extract_document(
+                        str(file_full), content_type,
+                        hint_text=f"{s.get('subject', '')} {s.get('body_text', '')[:500]}",
                     )
+                    extracted_text, ocr_status, vision_images = _doc.text, _doc.status, _doc.vision_images
 
                 attachments.append(PerceivedAttachment(
                     filename=att_meta.get("filename", file_rel),
