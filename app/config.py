@@ -60,6 +60,16 @@ SMTP_USE_SSL = _env_truthy("SMTP_USE_SSL", default=False)  # implicit TLS (port 
 # 0 disables the absolute cap (not recommended).
 SESSION_ABSOLUTE_MAX_DAYS = _env_int("SESSION_ABSOLUTE_MAX_DAYS", 7)
 
+# Per-account login lockout (on top of the per-IP rate limit): after this
+# many consecutive wrong passwords for one email, password login for that
+# email pauses, doubling each further failure up to the cap. Tracked by
+# email hash for existing AND non-existing addresses alike, so the lockout
+# response never reveals whether an account exists.
+LOGIN_MAX_FAILED_ATTEMPTS = max(1, _env_int("LOGIN_MAX_FAILED_ATTEMPTS", 5))
+LOGIN_LOCKOUT_MINUTES = max(1, _env_int("LOGIN_LOCKOUT_MINUTES", 15))
+LOGIN_LOCKOUT_MAX_MINUTES = max(
+    LOGIN_LOCKOUT_MINUTES, _env_int("LOGIN_LOCKOUT_MAX_MINUTES", 120))
+
 # Production signals: a hosted platform env or a public https base URL.
 # Localhost / DEMO_MODE runs keep working with the dev fallback (with a loud
 # warning), but a real deployment must provide its own SECRET_KEY because
