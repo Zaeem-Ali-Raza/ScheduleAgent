@@ -707,6 +707,54 @@ def clear_past_events(
     }
 
 
+@router.post("/events/delete-all")
+def delete_all_events(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Deletes ALL of the current user's events (past and future).
+
+    Synced Google Calendar entries are removed too, and the user's
+    ScheduleConflict rows are cleared. Other users' events/conflicts
+    are never touched. The UI requires a typed DELETE confirmation
+    before calling this.
+    """
+    events = db.query(ExtractedEvent).filter(
+        ExtractedEvent.user_id == user.id
+    ).all()
+
+    action_svc = CalendarActionService(user, db)
+    gcal_deleted_count = 0
+    for ev in events:
+        if action_svc.delete_google_calendar_event(ev):
+            gcal_deleted_count += 1
+
+    conflicts_deleted = db.query(ScheduleConflict).filter(
+        ScheduleConflict.user_id == user.id
+    ).delete(synchronize_session=False)
+
+    for ev in events:
+        db.delete(ev)
+    deleted_count = len(events)
+    db.commit()
+    record_security_event(
+        db, user.id, "all_events_deleted", "info",
+        {
+            "deleted_count": deleted_count,
+            "gcal_deleted": gcal_deleted_count,
+            "conflicts_deleted": conflicts_deleted,
+        },
+        request=request
+    )
+    return {
+        "status": "success",
+        "deleted_count": deleted_count,
+        "google_calendar_deleted": gcal_deleted_count,
+        "conflicts_deleted": conflicts_deleted,
+    }
+
+
 @router.delete("/events/{event_id}")
 def delete_event(
     event_id: int,
