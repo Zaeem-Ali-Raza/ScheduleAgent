@@ -14,6 +14,7 @@ import httpx
 import dateutil.parser as dp
 
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
+from app.security import sanitize_event_text
 from agent.perception import PerceivedEmail, PerceivedAttachment
 
 # In-memory extraction cache: keyed by user_id + message_id + content hash so
@@ -404,6 +405,13 @@ def _finalize_candidate(
         cand.description = _append_note(cand.description, END_TIME_DROPPED_NOTE)
     if cand.event_type not in _ALLOWED_EVENT_TYPES:
         cand.event_type = "notice"
+    # Stored-XSS defence-in-depth: email/Gemini-derived text fields are
+    # sanitized here so no caller (agent cycle, preview API, cache) can
+    # persist or return a raw <script>/onerror= payload.
+    cand.title = sanitize_event_text(cand.title, fallback="Untitled event")
+    cand.course = sanitize_event_text(cand.course)
+    cand.location = sanitize_event_text(cand.location)
+    cand.description = sanitize_event_text(cand.description)
     if _is_past_event(cand.date, cand.start_time, anchor):
         cand.confidence_hint = min(cand.confidence_hint, 0.40)
         cand.description = _append_note(cand.description, PAST_DATE_FLAG)
