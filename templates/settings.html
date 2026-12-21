@@ -65,24 +65,24 @@
             <div class="form-row">
                 <div class="form-group">
                     <label>Reminder 1 (Minutes Before Event)</label>
-                    <input type="number" id="reminder-1" class="form-control" value="{{ settings.reminder_minutes_1 or 1440 }}">
-                    <small class="field-hint">1440 = 24 hours before</small>
+                    <input type="number" id="reminder-1" class="form-control" value="{{ settings.reminder_minutes_1 if settings.reminder_minutes_1 is not none else 1440 }}" min="0" max="40320">
+                    <small class="field-hint">1440 = 24 hours before; 0 = reminder off</small>
                 </div>
                 <div class="form-group">
                     <label>Reminder 2 (Minutes Before Event)</label>
-                    <input type="number" id="reminder-2" class="form-control" value="{{ settings.reminder_minutes_2 or 60 }}">
-                    <small class="field-hint">60 = 1 hour before</small>
+                    <input type="number" id="reminder-2" class="form-control" value="{{ settings.reminder_minutes_2 if settings.reminder_minutes_2 is not none else 60 }}" min="0" max="40320">
+                    <small class="field-hint">60 = 1 hour before; 0 = reminder off</small>
                 </div>
             </div>
 
             <div class="form-row">
                 <div class="form-group">
                     <label>Work Start Hour (24-hr)</label>
-                    <input type="number" id="work-start" class="form-control" min="0" max="23" value="{{ settings.work_start_hour or 8 }}">
+                    <input type="number" id="work-start" class="form-control" min="0" max="23" value="{{ settings.work_start_hour if settings.work_start_hour is not none else 8 }}">
                 </div>
                 <div class="form-group">
                     <label>Work End Hour (24-hr)</label>
-                    <input type="number" id="work-end" class="form-control" min="1" max="24" value="{{ settings.work_end_hour or 20 }}">
+                    <input type="number" id="work-end" class="form-control" min="1" max="23" value="{{ settings.work_end_hour or 20 }}">
                 </div>
             </div>
 
