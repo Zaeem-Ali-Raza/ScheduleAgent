@@ -98,6 +98,19 @@
                     </div>
                     <button type="submit" class="btn btn-primary btn-block">Create Free Personal Account</button>
                 </form>
+
+                <div style="margin-top: 0.9rem; border-top: 1px solid var(--border, #e5e7eb); padding-top: 0.8rem;">
+                    <form action="/auth/forgot-password" method="POST" style="display: flex; gap: 0.5rem; margin-bottom: 0.5rem;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token or '' }}">
+                        <input type="email" name="email" class="form-control" required placeholder="Email for password reset" style="flex: 1;">
+                        <button type="submit" class="btn btn-sm btn-outline">Forgot password?</button>
+                    </form>
+                    <form action="/auth/resend-verification" method="POST" style="display: flex; gap: 0.5rem;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token or '' }}">
+                        <input type="email" name="email" class="form-control" required placeholder="Email to verify" style="flex: 1;">
+                        <button type="submit" class="btn btn-sm btn-outline">Resend verification email</button>
+                    </form>
+                </div>
             </div>
 
             {% if demo_mode %}
