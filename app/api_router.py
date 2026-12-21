@@ -33,6 +33,7 @@ from app.security import (
     export_encrypted_backup,
     import_encrypted_backup,
     revoke_all_user_sessions,
+    sanitize_event_text,
 )
 from agent.agent import run_agent_cycle, recompute_user_conflicts
 from agent.perception import extract_text_from_file, PerceivedEmail, PerceivedAttachment
@@ -486,6 +487,15 @@ def create_event(
     db: Session = Depends(get_db)
 ):
     """Creates a schedule event directly in pending review status."""
+    # Stored-XSS defence-in-depth: strip dangerous markup from text
+    # fields before they reach the database / API JSON (plain text is
+    # stored, templates still escape on render - no double-escaping).
+    req.title = sanitize_event_text(req.title)
+    req.course = sanitize_event_text(req.course)
+    req.location = sanitize_event_text(req.location)
+    req.description = sanitize_event_text(req.description)
+    if req.event_type is not None:
+        req.event_type = sanitize_event_text(req.event_type, fallback="notice")
     if not req.title or not req.title.strip() or not req.date:
         raise HTTPException(status_code=400, detail="Both title and date (YYYY-MM-DD) are required.")
     req.start_time = _clean_time(req.start_time)
@@ -610,6 +620,17 @@ def update_event(
     merged_date = req.date if req.date is not None else event.date
     merged_start = _clean_time(req.start_time) if req.start_time is not None else event.start_time
     merged_end = _clean_time(req.end_time) if req.end_time is not None else event.end_time
+    # Same stored-XSS sanitization as create, on every text field sent.
+    if req.title is not None:
+        req.title = sanitize_event_text(req.title)
+    if req.course is not None:
+        req.course = sanitize_event_text(req.course)
+    if req.location is not None:
+        req.location = sanitize_event_text(req.location)
+    if req.description is not None:
+        req.description = sanitize_event_text(req.description)
+    if req.event_type is not None:
+        req.event_type = sanitize_event_text(req.event_type, fallback="notice")
     if req.title is not None and not req.title.strip():
         raise HTTPException(status_code=400, detail="title must not be empty.")
     _validate_event_datetime_or_400(merged_date, merged_start, merged_end)
@@ -1027,6 +1048,13 @@ def _score_and_save_candidates(
     synced_count = 0
 
     for cand in candidates:
+        # Sanitize before dedupe/save AND before the preview JSON below,
+        # so a payload title never reaches DB or API raw.
+        cand.title = sanitize_event_text(cand.title, fallback="Untitled event")
+        cand.course = sanitize_event_text(cand.course)
+        cand.location = sanitize_event_text(cand.location)
+        cand.description = sanitize_event_text(cand.description)
+        cand.event_type = sanitize_event_text(cand.event_type, fallback="notice")
         u_score = utility_engine.evaluate(cand)
         saved_id = None
         gcal_id = None
