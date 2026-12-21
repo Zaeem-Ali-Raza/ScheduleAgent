@@ -39,7 +39,8 @@ from agent.perception import extract_text_from_file, PerceivedEmail, PerceivedAt
 from agent.extractor import ScheduleExtractor
 from agent.utility import UtilityEngine
 from agent.actions import CalendarActionService
-from app.push_service import send_push_notification
+from app.push_service import send_push_notification, is_allowed_push_endpoint
+from fastapi.responses import JSONResponse
 
 
 def require_csrf_on_write(request: Request):
@@ -49,6 +50,77 @@ def require_csrf_on_write(request: Request):
 
 
 router = APIRouter(prefix="/api", tags=["api"], dependencies=[Depends(require_csrf_on_write)])
+
+
+# =============================================================================
+# Input validation helpers (B-04)
+# =============================================================================
+def _local_validate_event_datetime(date_str, start_time, end_time):
+    """Strict YYYY-MM-DD / HH:MM validation. Returns an error string or None.
+
+    Past dates are allowed here on purpose: manual/backfilled events and
+    the clear-past flow rely on them; extraction-side past handling is the
+    agent layer's job.
+    """
+    import re
+    if not date_str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(date_str).strip()):
+        return "date must be in YYYY-MM-DD format."
+    try:
+        datetime.strptime(str(date_str).strip(), "%Y-%m-%d")
+    except ValueError:
+        return f"date '{date_str}' is not a real calendar date."
+    parsed = {}
+    for label, value in (("start_time", start_time), ("end_time", end_time)):
+        if value is None or str(value).strip() == "":
+            parsed[label] = None
+            continue
+        text = str(value).strip()
+        if not re.fullmatch(r"\d{2}:\d{2}", text):
+            return f"{label} must be in HH:MM (24-hour) format."
+        try:
+            parsed[label] = datetime.strptime(text, "%H:%M")
+        except ValueError:
+            return f"{label} '{value}' is not a valid time of day."
+    if parsed["end_time"] is not None and parsed["start_time"] is None:
+        return "end_time requires a start_time."
+    if (
+        parsed["start_time"] is not None
+        and parsed["end_time"] is not None
+        and parsed["end_time"] <= parsed["start_time"]
+    ):
+        return "end_time must be after start_time."
+    return None
+
+
+def _validate_event_datetime_or_400(date_str, start_time, end_time):
+    """Validate event date/times, preferring the agent layer's validator."""
+    error = None
+    try:
+        from agent.extractor import validate_event_datetime
+    except Exception:
+        validate_event_datetime = None
+    if validate_event_datetime is not None:
+        try:
+            error = validate_event_datetime(date_str, start_time or None, end_time or None)
+        except Exception:
+            error = None
+        # The API deliberately accepts past dates (manual entry/clear-past);
+        # only format/range/order errors are 400s here.
+        if error and "past" in str(error).lower():
+            error = None
+    if not error:
+        error = _local_validate_event_datetime(date_str, start_time, end_time)
+    if error:
+        raise HTTPException(status_code=400, detail=f"Invalid event date/time: {error}")
+
+
+def _clean_time(value):
+    """Empty string from a form means 'no time' (all-day), not a time."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
 
 
 def _require_step_up_if_enabled(user: User, request: Request, code: Optional[str] = None):
@@ -159,8 +231,44 @@ class TextExtractRequest(BaseModel):
 # =============================================================================
 @router.post("/scan")
 def trigger_scan(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Triggers an incremental perception -> decision -> action cycle."""
-    result = run_agent_cycle(user.id, db)
+    """Triggers an incremental perception -> decision -> action cycle.
+
+    A not-connected Google account is surfaced explicitly (HTTP 409 with
+    status/error/detail) instead of silently returning demo/empty results.
+    """
+    try:
+        result = run_agent_cycle(user.id, db)
+    except Exception as exc:
+        try:
+            from agent.perception import GoogleNotConnectedError
+        except Exception:
+            GoogleNotConnectedError = ()
+        if GoogleNotConnectedError and isinstance(exc, GoogleNotConnectedError):
+            message = str(exc) or (
+                "Google account is not connected. Connect Google "
+                "(Sign in with Google) before scanning your inbox."
+            )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "google_not_connected",
+                    "error": message,
+                    "detail": message,
+                    "processed_emails": 0,
+                    "new_events": 0,
+                    "conflicts": 0,
+                },
+            )
+        raise
+    if isinstance(result, dict) and result.get("status") == "google_not_connected":
+        message = result.get("error") or result.get("detail") or (
+            "Google account is not connected. Connect Google "
+            "(Sign in with Google) before scanning your inbox."
+        )
+        return JSONResponse(
+            status_code=409,
+            content={**result, "error": message, "detail": message},
+        )
     return result
 
 
@@ -284,7 +392,16 @@ def list_events(
 
 
 def _escape_ics(value: str) -> str:
-    return (value or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+    # RFC 5545 TEXT escaping; CR/LF must never break out into a new property.
+    return (
+        (value or "")
+        .replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\r", "\\n")
+        .replace("\n", "\\n")
+    )
 
 
 @router.get("/events/export.ics")
@@ -297,8 +414,9 @@ def export_events_ics(user: User = Depends(get_current_user), db: Session = Depe
 
     tz_name = (user.settings.timezone if user.settings else "Asia/Karachi") or "Asia/Karachi"
     epoch = (user.settings.encryption_key_epoch if user.settings else 1) or 1
-    rem1 = int(user.settings.reminder_minutes_1 or 1440) if user.settings else 1440
-    rem2 = int(user.settings.reminder_minutes_2 or 60) if user.settings else 60
+    # 0 means reminder off; only NULL falls back to the default.
+    rem1 = 1440 if not user.settings or user.settings.reminder_minutes_1 is None else int(user.settings.reminder_minutes_1)
+    rem2 = 60 if not user.settings or user.settings.reminder_minutes_2 is None else int(user.settings.reminder_minutes_2)
 
     lines = [
         "BEGIN:VCALENDAR",
@@ -368,8 +486,11 @@ def create_event(
     db: Session = Depends(get_db)
 ):
     """Creates a schedule event directly in pending review status."""
-    if not req.title or not req.date:
+    if not req.title or not req.title.strip() or not req.date:
         raise HTTPException(status_code=400, detail="Both title and date (YYYY-MM-DD) are required.")
+    req.start_time = _clean_time(req.start_time)
+    req.end_time = _clean_time(req.end_time)
+    _validate_event_datetime_or_400(req.date, req.start_time, req.end_time)
     from agent.agent import compute_dedupe_hash
     from app.config import encrypt_pii
 
@@ -485,12 +606,21 @@ def update_event(
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
+    # Validate the merged result first so a bad edit changes nothing.
+    merged_date = req.date if req.date is not None else event.date
+    merged_start = _clean_time(req.start_time) if req.start_time is not None else event.start_time
+    merged_end = _clean_time(req.end_time) if req.end_time is not None else event.end_time
+    if req.title is not None and not req.title.strip():
+        raise HTTPException(status_code=400, detail="title must not be empty.")
+    _validate_event_datetime_or_400(merged_date, merged_start, merged_end)
+
     if req.title is not None: event.title = req.title
     if req.event_type is not None: event.event_type = req.event_type
     if req.course is not None: event.course = req.course
     if req.date is not None: event.date = req.date
-    if req.start_time is not None: event.start_time = req.start_time
-    if req.end_time is not None: event.end_time = req.end_time
+    # Assign merged times directly so "" can clear a time back to all-day.
+    event.start_time = merged_start
+    event.end_time = merged_end
     if req.location is not None: event.location = req.location
     if req.description is not None:
         from app.config import encrypt_pii
@@ -597,6 +727,13 @@ def register_push_subscription(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if not is_allowed_push_endpoint(req.endpoint):
+        raise HTTPException(
+            status_code=400,
+            detail="Push endpoint is not an allowed Web Push service "
+                   "(https FCM / Mozilla / Apple / Windows push hosts only).",
+        )
+
     existing = db.query(PushSubscription).filter(
         PushSubscription.user_id == user.id,
         PushSubscription.endpoint == req.endpoint
@@ -610,7 +747,15 @@ def register_push_subscription(
             auth=req.auth
         )
         db.add(sub)
-        db.commit()
+
+    # Subscribing is the opt-in: flip push_enabled on so the reminder
+    # scheduler / push service (which respect the setting) actually send.
+    settings = user.settings
+    if not settings:
+        settings = UserSettings(user_id=user.id)
+        db.add(settings)
+    settings.push_enabled = True
+    db.commit()
 
     return {"status": "success", "message": "Push subscription registered"}
 
@@ -691,6 +836,8 @@ def apply_conflict_resolution(
     if not target_event:
         raise HTTPException(status_code=404, detail="Target event not found")
 
+    _validate_event_datetime_or_400(req.new_date, req.new_start_time, req.new_end_time)
+
     # Apply new slot
     target_event.date = req.new_date
     target_event.start_time = req.new_start_time
@@ -766,6 +913,37 @@ def update_settings(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    # Validate everything before mutating anything (B-04).
+    import math
+    from zoneinfo import ZoneInfo
+    if req.timezone is not None:
+        try:
+            ZoneInfo(req.timezone)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"timezone '{req.timezone}' is not a valid IANA timezone name.")
+    for label, value in (
+        ("reminder_minutes_1", req.reminder_minutes_1),
+        ("reminder_minutes_2", req.reminder_minutes_2),
+    ):
+        if value is not None and not (0 <= value <= 40320):
+            raise HTTPException(status_code=400, detail=f"{label} must be between 0 (off) and 40320 minutes (4 weeks).")
+    if req.auto_add_threshold is not None and (
+        not math.isfinite(req.auto_add_threshold) or not (0 <= req.auto_add_threshold <= 1)
+    ):
+        raise HTTPException(status_code=400, detail="auto_add_threshold must be between 0 and 1.")
+    if req.scan_interval_minutes is not None and not (1 <= req.scan_interval_minutes <= 1440):
+        raise HTTPException(status_code=400, detail="scan_interval_minutes must be between 1 and 1440.")
+    _existing = user.settings
+    _work_start = req.work_start_hour if req.work_start_hour is not None else (
+        _existing.work_start_hour if _existing and _existing.work_start_hour is not None else 8)
+    _work_end = req.work_end_hour if req.work_end_hour is not None else (
+        _existing.work_end_hour if _existing and _existing.work_end_hour is not None else 20)
+    for label, value in (("work_start_hour", _work_start), ("work_end_hour", _work_end)):
+        if not (0 <= value <= 23):
+            raise HTTPException(status_code=400, detail=f"{label} must be between 0 and 23.")
+    if _work_start >= _work_end:
+        raise HTTPException(status_code=400, detail="work_start_hour must be before work_end_hour.")
+
     s = user.settings
     if not s:
         s = UserSettings(user_id=user.id)
@@ -990,7 +1168,7 @@ def extract_from_pasted_text(
     )
 
     tz_name = (user.settings.timezone if user.settings else "Asia/Karachi") or "Asia/Karachi"
-    candidates = ScheduleExtractor().extract_events(mock_email, timezone_str=tz_name)
+    candidates = ScheduleExtractor().extract_events(mock_email, timezone_str=tz_name, user_id=user.id)
     outcome = _score_and_save_candidates(
         candidates=candidates,
         user=user,
@@ -1050,8 +1228,42 @@ async def test_file_upload(
     temp_file_path = user_dir / f"doc_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_{val.safe_filename}"
     temp_file_path.write_bytes(content_bytes)
 
-    # 1. OCR / PyMuPDF text extraction
-    extracted_text = extract_text_from_file(str(temp_file_path), val.detected_type)
+    # 1. OCR / PyMuPDF text extraction (with status so OCR failure is
+    # surfaced to the user instead of looking like "no events found")
+    ocr_status = "ok"
+    try:
+        from agent.perception import extract_text_from_file_with_status
+        extracted_text, ocr_status = extract_text_from_file_with_status(
+            str(temp_file_path), val.detected_type
+        )
+    except Exception:
+        extracted_text = extract_text_from_file(str(temp_file_path), val.detected_type)
+        if not extracted_text and (val.detected_type or "").startswith("image/"):
+            try:
+                from agent.perception import tesseract_available
+                ocr_status = "empty" if tesseract_available() else "unavailable"
+            except Exception:
+                ocr_status = "failed"
+        elif not extracted_text:
+            ocr_status = "empty"
+    ocr_warning = None
+    if ocr_status == "unavailable":
+        ocr_warning = (
+            "OCR is unavailable on this server (Tesseract is not installed), "
+            "so text could not be read from this image/scanned document. "
+            "Try a text-based PDF, paste the notice text instead, or ask the "
+            "operator to install Tesseract."
+        )
+    elif ocr_status == "failed":
+        ocr_warning = (
+            "Text extraction failed for this file. It may be corrupt or too "
+            "blurry to read - try a clearer photo or paste the text instead."
+        )
+    elif ocr_status == "empty" and not extracted_text:
+        ocr_warning = (
+            "No readable text was found in this file. If it is a photo or "
+            "scanned document, try a clearer, well-lit image."
+        )
 
     # 2. Scan extracted document text for hidden prompt injection
     strict_guard = True if not user.settings or user.settings.strict_prompt_guard is None else bool(user.settings.strict_prompt_guard)
@@ -1104,7 +1316,7 @@ async def test_file_upload(
 
     # 4. Run Extractor (Gemini text/vision + fallback rules) & Utility scoring
     tz_name = (user.settings.timezone if user.settings else "Asia/Karachi") or "Asia/Karachi"
-    candidates = ScheduleExtractor().extract_events(mock_email, timezone_str=tz_name)
+    candidates = ScheduleExtractor().extract_events(mock_email, timezone_str=tz_name, user_id=user.id)
     outcome = _score_and_save_candidates(
         candidates=candidates,
         user=user,
@@ -1118,6 +1330,9 @@ async def test_file_upload(
     return {
         "filename": val.safe_filename,
         "detected_type": val.detected_type,
+        "ocr_status": ocr_status,
+        "ocr_warning": ocr_warning,
+        "warning": ocr_warning,
         "security_status": sec_report.action_taken,
         "filesize": len(content_bytes),
         "extracted_text_preview": safe_text[:500] if safe_text else "",
@@ -1306,10 +1521,38 @@ def configure_security_pin(
     return {"status": "success", "pin_enabled": True}
 
 
+# Pending TOTP secrets live server-side only. The session cookie is signed
+# but readable, so the secret itself must never go in it - only an opaque
+# id with a short expiry. NOTE: in-memory store assumes a single instance;
+# move to DB/Redis before running multiple workers.
+_PENDING_TOTP: Dict[str, Dict[str, Any]] = {}
+_PENDING_TOTP_TTL_SECONDS = 600
+
+
+def _purge_expired_pending_totp():
+    import time as _time
+    now_ts = _time.time()
+    for key in [k for k, v in _PENDING_TOTP.items() if v["expires_at"] <= now_ts]:
+        _PENDING_TOTP.pop(key, None)
+
+
 @router.post("/security/totp/setup")
 def setup_totp_2fa(request: Request, user: User = Depends(get_current_user)):
+    import secrets as _secrets
+    import time as _time
+    _purge_expired_pending_totp()
+    # Drop any previous pending setup for this user.
+    for key in [k for k, v in _PENDING_TOTP.items() if v["user_id"] == user.id]:
+        _PENDING_TOTP.pop(key, None)
     secret = generate_totp_secret()
-    request.session["pending_totp_secret"] = secret
+    pending_id = _secrets.token_urlsafe(24)
+    _PENDING_TOTP[pending_id] = {
+        "user_id": user.id,
+        "secret": secret,
+        "expires_at": _time.time() + _PENDING_TOTP_TTL_SECONDS,
+    }
+    request.session.pop("pending_totp_secret", None)  # legacy cookie cleanup
+    request.session["pending_totp_id"] = pending_id
     uri = get_totp_uri(user.email, secret, issuer="ScheduleAgent")
     return {"secret": secret, "otpauth_uri": uri}
 
@@ -1321,9 +1564,12 @@ def enable_totp_2fa(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    pending_secret = request.session.get("pending_totp_secret")
+    _purge_expired_pending_totp()
+    pending_id = request.session.get("pending_totp_id")
+    pending = _PENDING_TOTP.get(pending_id) if pending_id else None
+    pending_secret = pending["secret"] if pending and pending["user_id"] == user.id else None
     if not pending_secret:
-        raise HTTPException(status_code=400, detail="No pending 2FA setup found. Click Setup 2FA first.")
+        raise HTTPException(status_code=400, detail="No pending 2FA setup found (or it expired). Click Setup 2FA first.")
     if not verify_totp(pending_secret, req.code):
         raise HTTPException(status_code=400, detail="Invalid 6-digit Authenticator code.")
 
@@ -1335,6 +1581,8 @@ def enable_totp_2fa(
     epoch = s.encryption_key_epoch or 1
     s.totp_secret_enc = encrypt_token(pending_secret, epoch=epoch)
     s.totp_enabled = True
+    _PENDING_TOTP.pop(pending_id, None)
+    request.session.pop("pending_totp_id", None)
     request.session.pop("pending_totp_secret", None)
     db.commit()
     record_security_event(db, user.id, "totp_enabled", "info", {}, request=request)
