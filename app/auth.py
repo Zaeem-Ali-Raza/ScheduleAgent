@@ -69,12 +69,39 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     return user
 
 
+def connected_google_email(user: User, db: Session) -> str:
+    """Email of the connected Google account, '' if unknown/legacy."""
+    token = db.query(OAuthToken).filter(OAuthToken.user_id == user.id).first()
+    return ((getattr(token, "google_email", None) or "").strip().lower()) if token else ""
+
+
+def google_account_mismatch(user: User, db: Session) -> Optional[str]:
+    """Clear error if connected Gmail != account email, else None.
+
+    Legacy tokens without google_email return None (allowed; dashboard
+    shows a reconnect-to-verify hint instead of blocking).
+    """
+    google_email = connected_google_email(user, db)
+    account_email = (user.email or "").strip().lower()
+    if google_email and account_email and google_email != account_email:
+        return (
+            f"Connected Gmail ({google_email}) does not match your account "
+            f"({account_email}). Gmail scan and Google Calendar sync are "
+            f"blocked so mail/events do not go to the wrong account. "
+            f"Sign in with Google using {account_email} to fix this."
+        )
+    return None
+
+
 def get_google_credentials(user: User, db: Session) -> Optional[Credentials]:
     """
     Returns valid Google Credentials for user, auto-refreshing expired tokens using the encrypted refresh token.
     """
     token_record = db.query(OAuthToken).filter(OAuthToken.user_id == user.id).first()
     if not token_record or not token_record.encrypted_refresh_token:
+        return None
+
+    if google_account_mismatch(user, db):
         return None
 
     epoch = (user.settings.encryption_key_epoch if user.settings else 1) or 1
