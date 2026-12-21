@@ -79,6 +79,9 @@ class OAuthToken(Base):
     access_token = Column(Text, nullable=True)
     token_expiry = Column(DateTime, nullable=True)
     scope = Column(Text, nullable=True)
+    # Email of the connected Google account (from OAuth userinfo). Used to
+    # detect account/Gmail mismatch; NULL for legacy tokens.
+    google_email = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
