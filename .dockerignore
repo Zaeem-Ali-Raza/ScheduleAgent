@@ -1,15 +1,33 @@
+# Secrets must never enter the image
+.env
+.env.*
+!.env.example
+credentials.json
+credentials*.json
+token*.json
+*.key
+*.pem
+vapid_private.pem
+
+# Runtime data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+assistant.db*
+uploads/
+*.log
+
+# Dev-only material
+.git/
+.github/
 venv/
+.venv/
+env/
 __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
-*.db
-*.db-shm
-*.db-wal
-.env
-credentials.json
-token*.json
-*.pem
-uploads/
-*.log
-.git/
+tests/
+Start_ScheduleAgent.bat
