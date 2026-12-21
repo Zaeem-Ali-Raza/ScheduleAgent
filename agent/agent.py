@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from datetime import date, datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -7,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.config import encrypt_pii
 from app.models import (
     User, UserSettings, ProcessedEmail, Attachment,
-    ExtractedEvent, ScheduleConflict, AgentLog
+    ExtractedEvent, ScheduleConflict, AgentLog, SecurityIncident
 )
 from app.security import (
     scan_email_security,
@@ -70,6 +71,58 @@ def _is_past_or_invalid_date(date_str: Optional[str], timezone_str: Optional[str
     return cand_date < today
 
 
+_VERIFICATION_CODE_RE = re.compile(
+    r"\b(otp|verification code|one[- ]time (?:code|password)|"
+    r"security code|login code|sign[- ]in code|passcode)\b",
+    re.IGNORECASE,
+)
+
+
+def _record_rejected_email_incident(db: Session, user_id: int, email: PerceivedEmail, eval_res) -> None:
+    """Make relevance-filter rejections visible in the Security Center.
+
+    Spam/OTP mail correctly creates no event, but silently dropping it
+    left the user unable to see what happened or why. Record a low-risk
+    'rejected' incident (never the OTP value itself), deduped by
+    message_id so a rescan cannot pile up copies.
+    """
+    source_ref = f"{email.message_id}: {mask_sensitive_text(email.subject)[:80]}"
+    existing = (
+        db.query(SecurityIncident)
+        .filter(
+            SecurityIncident.user_id == user_id,
+            SecurityIncident.source_type == "email",
+            SecurityIncident.action_taken == "rejected",
+        )
+        .all()
+    )
+    if any((inc.source_ref or "").startswith(f"{email.message_id}:") for inc in existing):
+        return
+
+    is_code = bool(
+        _VERIFICATION_CODE_RE.search(
+            f"{email.subject}\n{email.snippet}\n{email.body_text}"
+        )
+    )
+    indicators = [
+        mask_sensitive_text(eval_res.reason),
+        f"Relevance score: {eval_res.score:.2f}",
+    ]
+    if is_code:
+        indicators.append("Verification-code email; code value not stored")
+    record_security_incident(
+        db=db,
+        user_id=user_id,
+        source_type="email",
+        source_ref=source_ref,
+        threat_type="verification_code" if is_code else "spam_or_irrelevant",
+        severity="low",
+        risk_score=10 if is_code else 15,
+        indicators=indicators,
+        action_taken="rejected",
+    )
+
+
 def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     """
     Executes the complete Perception -> Decision (Rules, Extraction, Utility, CSP) -> Action loop.
@@ -130,6 +183,19 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     relevant_emails: List[Tuple[PerceivedEmail, bool]] = []
 
     for email in perceptions:
+        # Idempotency guard (perception normally filters these out):
+        # never reprocess -- or re-record incidents for -- a known email.
+        already = (
+            db.query(ProcessedEmail.id)
+            .filter(
+                ProcessedEmail.user_id == user.id,
+                ProcessedEmail.message_id == email.message_id,
+            )
+            .first()
+        )
+        if already:
+            continue
+
         # Step 2A: Information Security Guard (Prompt Injection, Phishing & Spoofing)
         sec_report = scan_email_security(
             subject=mask_sensitive_text(email.subject),
@@ -221,6 +287,9 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
 
         if eval_res.is_relevant:
             relevant_emails.append((email, bool(eval_res.is_trusted_sender)))
+        else:
+            # Visible in Security Center with the reason, not silently dropped.
+            _record_rejected_email_incident(db, user.id, email, eval_res)
 
     # =========================================================================
     # 3. EXTRACTION STAGE (Gemini + Fallback Rules)
