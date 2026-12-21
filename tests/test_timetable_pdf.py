@@ -37,6 +37,38 @@ def test_class_code_helpers():
     assert detect_class_code("no class here") == ""
 
 
+@pytest.mark.parametrize("typed", [
+    "BCS-SP25-4B",   # as printed
+    "SP25-BCS-4B",   # term first (the reported failure)
+    "bcs sp25 4b",   # spaces, lower case
+    "BCS/SP25/4B",   # slashes
+    "BCSSP254B",     # no separators
+    "4B-SP25-BCS",   # section first
+    "4b bcs sp25",   # section, program, term
+])
+def test_flexible_class_code_variants_select_printed_page(timetable_pdf, typed):
+    r = extract_document(timetable_pdf, "application/pdf", target_class=typed)
+    assert r.status == "ok", (typed, r.warning)
+    assert r.selected_pages == [2]
+    # Canonical code is the one printed in the PDF, not the typed order.
+    assert r.target_class == "BCS-SP25-4B"
+    assert "SubjectForBCS-SP25-4B" in r.text
+    assert "SubjectForBCS-SP25-4A" not in r.text
+
+
+@pytest.mark.parametrize("hint", [
+    "Timetable SP25-BCS-4C please",
+    "mera timetable bcs sp25 4c hy",
+    "Timetable BCSSP254C",
+    "4C-SP25-BCS timetable",
+])
+def test_flexible_class_code_detected_from_hint(timetable_pdf, hint):
+    assert detect_class_code(hint) == "BCS-SP25-4C"
+    r = extract_document(timetable_pdf, "application/pdf", hint_text=hint)
+    assert r.selected_pages == [3]
+    assert r.target_class == "BCS-SP25-4C"
+
+
 def test_target_class_selects_only_its_page_with_vision_image(timetable_pdf):
     r = extract_document(timetable_pdf, "application/pdf", target_class="BCS-SP25-4B")
     assert r.status == "ok"
