@@ -6,7 +6,7 @@ from googleapiclient.discovery import build
 
 from app.config import decrypt_pii
 from app.models import User, ExtractedEvent, CalendarEvent, UserSettings, AgentLog
-from app.auth import get_google_credentials
+from app.auth import get_google_credentials, google_account_mismatch
 from agent.perception import is_demo_user
 
 
@@ -110,7 +110,15 @@ class CalendarActionService:
         }
 
     def _google_credentials(self):
-        """Usable Google credentials, or None (missing/expired/revoked)."""
+        """Usable Google credentials, or None (missing/expired/revoked).
+
+        Known account/Gmail mismatch also returns None: syncing to the
+        wrong account's calendar is exactly what must never happen.
+        """
+        mismatch = google_account_mismatch(self.user, self.db)
+        if mismatch:
+            self.log("action", "error", mismatch, {"error": "google_account_mismatch"})
+            return None
         try:
             return get_google_credentials(self.user, self.db)
         except Exception as e:
@@ -159,11 +167,14 @@ class CalendarActionService:
             google_event_id = f"demo_gcal_{event.id}_{datetime.utcnow().strftime('%M%S')}"
             self.log("action", "info", f"Simulated (demo) Google Calendar sync for '{event.title}' (Demo Google Event ID: {google_event_id})")
         else:
+            mismatch = google_account_mismatch(self.user, self.db)
             self.log(
                 "action", "error",
-                f"Google Calendar sync nahi ho saka for '{event.title}': Google account "
-                "connected nahi hai. Event approved/pending rahega taake dobara try ho sake.",
-                {"error": "google_not_connected"},
+                mismatch or (
+                    f"Google Calendar sync nahi ho saka for '{event.title}': Google account "
+                    "connected nahi hai. Event approved/pending rahega taake dobara try ho sake."
+                ),
+                {"error": "google_account_mismatch" if mismatch else "google_not_connected"},
             )
             return None
 
