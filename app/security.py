@@ -42,6 +42,7 @@ from app import config as app_config
 from app.models import (
     AuthToken,
     ExtractedEvent,
+    LoginLockout,
     OAuthToken,
     ProcessedEmail,
     SecurityAuditLog,
@@ -949,6 +950,67 @@ class SlidingWindowRateLimiter:
 
 
 rate_limiter = SlidingWindowRateLimiter()
+
+
+# --- Per-account login lockout ---------------------------------------------
+# The per-IP limiter above slows one source; this stops a distributed
+# password-guessing run against one account. State is DB-backed (survives
+# restarts / multiple instances) and keyed by email hash for existing and
+# non-existing addresses alike (enumeration-safe).
+
+def _login_email_hash(email: str) -> str:
+    return hashlib.sha256((email or "").strip().lower().encode()).hexdigest()
+
+
+def login_lockout_remaining_seconds(db: Session, email: str,
+                                    now: Optional[datetime] = None) -> int:
+    """Seconds left on this email's lockout, 0 if not locked."""
+    now = now or datetime.utcnow()
+    row = db.query(LoginLockout).filter(
+        LoginLockout.email_hash == _login_email_hash(email)).first()
+    if row and row.locked_until and row.locked_until > now:
+        return max(1, int((row.locked_until - now).total_seconds()) + 1)
+    return 0
+
+
+def record_failed_login(db: Session, email: str,
+                        now: Optional[datetime] = None) -> Tuple[bool, int]:
+    """Count one wrong password. Returns (now_locked, retry_after_seconds).
+
+    Lock starts at LOGIN_MAX_FAILED_ATTEMPTS consecutive failures for
+    LOGIN_LOCKOUT_MINUTES and doubles per further failure, capped at
+    LOGIN_LOCKOUT_MAX_MINUTES. Caller commits.
+    """
+    now = now or datetime.utcnow()
+    email_hash = _login_email_hash(email)
+    row = db.query(LoginLockout).filter(
+        LoginLockout.email_hash == email_hash).first()
+    if row is None:
+        row = LoginLockout(email_hash=email_hash, failed_count=0)
+        db.add(row)
+    row.failed_count = (row.failed_count or 0) + 1
+    row.last_failed_at = now
+    row.updated_at = now
+    threshold = app_config.LOGIN_MAX_FAILED_ATTEMPTS
+    if row.failed_count >= threshold:
+        over = row.failed_count - threshold
+        minutes = min(app_config.LOGIN_LOCKOUT_MINUTES * (2 ** over),
+                      app_config.LOGIN_LOCKOUT_MAX_MINUTES)
+        row.locked_until = now + timedelta(minutes=minutes)
+        db.flush()
+        return True, minutes * 60
+    row.locked_until = None
+    db.flush()
+    return False, 0
+
+
+def reset_login_lockout(db: Session, email: str) -> None:
+    """Clear failure state after a successful login / password reset."""
+    row = db.query(LoginLockout).filter(
+        LoginLockout.email_hash == _login_email_hash(email)).first()
+    if row is not None:
+        db.delete(row)
+        db.flush()
 
 
 def get_or_create_csrf_token(request: Request) -> str:
