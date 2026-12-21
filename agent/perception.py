@@ -147,22 +147,155 @@ def clean_html_to_text(raw_html: str) -> str:
 # Class/section codes as printed on university timetables, e.g.
 # BCS-SP25-4B, BSE-SP25-4, MBA-SP25-4. Used to pick one class's page out
 # of a large all-classes timetable PDF instead of feeding every page to AI.
+# Users type the three parts (program / term / section) in any order with
+# any separator -- SP25-BCS-4B, bcs sp25 4b, BCS/SP25/4B, BCSSP254B,
+# 4B-SP25-BCS -- so matching compares part SETS, never the raw string.
 CLASS_CODE_RE = re.compile(r"\b[A-Za-z]{2,6}\s*-\s*[A-Za-z]{2}\d{2}\s*-\s*\d[A-Za-z]?\b")
 LARGE_PDF_MIN_PAGES = 6
 LARGE_PDF_MIN_CLASS_CODES = 3
 
+_PROGRAM_RE = re.compile(r"^[A-Z]{2,6}$")
+_TERM_RE = re.compile(r"^[A-Z]{2}\d{2}$")
+_SECTION_RE = re.compile(r"^\d[A-Z]?$")
+
+
+
+def _classify_part(token: str) -> str:
+    """'program' | 'term' | 'section' | '' for one uppercase token."""
+    if _TERM_RE.match(token):
+        return "term"
+    if _SECTION_RE.match(token):
+        return "section"
+    if _PROGRAM_RE.match(token):
+        return "program"
+    return ""
+
+
+def _parts_dict_to_set(parts: Dict[str, str]):
+    if set(parts) == {"program", "term", "section"}:
+        return frozenset(parts.values())
+    return None
+
+
+def class_code_part_sets(value: Optional[str]) -> List[frozenset]:
+    """All valid {program, term, section} part sets a typed code can mean.
+
+    Accepts any part order and dash/space/slash/no separators. A glued
+    code can occasionally parse two ways, so every valid parse is kept
+    and matching succeeds if ANY parse equals a code printed in the PDF.
+    """
+    if not value:
+        return []
+    raw = str(value).strip().upper()
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", raw) if t]
+    results: List[frozenset] = []
+
+    def add(parts: Dict[str, str]):
+        s = _parts_dict_to_set(parts)
+        if s and s not in results:
+            results.append(s)
+
+    if len(tokens) == 3:
+        parts: Dict[str, str] = {}
+        for tok in tokens:
+            kind = _classify_part(tok)
+            if not kind or kind in parts:
+                parts = {}
+                break
+            parts[kind] = tok
+        add(parts)
+        return results
+
+    glued = re.sub(r"[^A-Z0-9]", "", raw)
+    if len(tokens) == 1 and glued:
+        # Try every split into three chunks and classify each chunk.
+        n = len(glued)
+        for i in range(1, n - 1):
+            for j in range(i + 1, n):
+                chunks = (glued[:i], glued[i:j], glued[j:])
+                parts = {}
+                for tok in chunks:
+                    kind = _classify_part(tok)
+                    if not kind or kind in parts:
+                        parts = {}
+                        break
+                    parts[kind] = tok
+                add(parts)
+    return results
+
+
+def class_code_parts(value: Optional[str]):
+    """Best single part set for a code, or None if it is not a class code."""
+    sets = class_code_part_sets(value)
+    return sets[0] if sets else None
+
+
+def _canonical_from_parts(parts) -> str:
+    """Program-term-section order, e.g. BCS-SP25-4B."""
+    by_kind = {}
+    for tok in parts:
+        by_kind[_classify_part(tok)] = tok
+    return "-".join(by_kind[k] for k in ("program", "term", "section"))
+
 
 def normalize_class_code(value: Optional[str]) -> str:
-    """' bcs - sp25 - 4b ' -> 'BCS-SP25-4B' (empty string if none)."""
+    """Any typed variant -> canonical 'BCS-SP25-4B'.
+
+    'SP25-BCS-4B', 'bcs sp25 4b' and 'BCSSP254B' all become
+    'BCS-SP25-4B'. Non-code values keep the old cleanup (upper, trimmed)
+    so callers can still show the user what they typed.
+    """
     if not value:
         return ""
-    return re.sub(r"\s*-\s*", "-", str(value).strip()).upper()
+    parts = class_code_parts(value)
+    if parts:
+        return _canonical_from_parts(parts)
+    return re.sub(r"\s*[-/]\s*", "-", str(value).strip()).upper()
+
+
+def find_class_codes(text: Optional[str]) -> List[str]:
+    """Class codes as printed in text (order preserved, '-' separators).
+
+    The printed order is kept so the canonical target_class reported to
+    the user matches what the PDF itself shows, even when they typed the
+    parts in a different order.
+    """
+    found: List[str] = []
+    src = text or ""
+    # Slide a 3-token window so a code inside a sentence ("Timetable for
+    # SP25-BCS-4B please") is found; parts must be joined only by
+    # dash/slash/space on the same line, as printed/typed.
+    toks = list(re.finditer(r"[A-Za-z0-9]+", src))
+    for k in range(len(toks) - 2):
+        window = toks[k:k + 3]
+        gaps_ok = all(
+            re.fullmatch(r"[ ]*[-/][ ]*| +", src[window[i].end():window[i + 1].start()])
+            for i in range(2)
+        )
+        if not gaps_ok:
+            continue
+        tokens = [t.group(0).upper() for t in window]
+        kinds = [_classify_part(t) for t in tokens]
+        if set(kinds) == {"program", "term", "section"}:
+            code = "-".join(tokens)
+            if code not in found:
+                found.append(code)
+    return found
 
 
 def detect_class_code(text: Optional[str]) -> str:
-    """First timetable class code in a subject/hint, normalized, or ''."""
-    m = CLASS_CODE_RE.search(text or "")
-    return normalize_class_code(m.group(0)) if m else ""
+    """First timetable class code in a subject/hint, any part order, or ''."""
+    codes = find_class_codes(text)
+    if codes:
+        return normalize_class_code(codes[0])
+    # Glued code with no separators typed in the hint, e.g. BCSSP254B.
+    for m in re.finditer(r"[A-Za-z0-9]+", text or ""):
+        tok = m.group(0)
+        if len(tok) >= 7 and any(c.isdigit() for c in tok):
+            parts = class_code_parts(tok)
+            if parts:
+                return _canonical_from_parts(parts)
+    return ""
 
 
 @dataclass
@@ -255,16 +388,32 @@ def extract_document(
             # Check if text is sufficient or if it's a scanned PDF
             # (measure raw page text, not the [PAGE n] markers)
             if len("".join(pages_text).strip()) > 40:
-                wanted = normalize_class_code(target_class) or detect_class_code(hint_text)
-                if wanted:
-                    hits = [
-                        i for i, t in enumerate(pages_text)
-                        if wanted in normalize_class_code(t.replace("\n", " "))
-                        or wanted.replace("-", "") in re.sub(r"[^A-Z0-9]", "", t.upper())
-                    ]
+                typed = (target_class or "").strip() or detect_class_code(hint_text)
+                wanted_sets = class_code_part_sets(typed)
+                if typed:
+                    # Match by part set: the user may type the parts in
+                    # any order/separator (SP25-BCS-4B) while the PDF
+                    # prints BCS-SP25-4B. Canonical = as printed in PDF.
+                    hits: List[int] = []
+                    canonical = ""
+                    for i, t in enumerate(pages_text):
+                        for printed in find_class_codes(t):
+                            if class_code_parts(printed) in wanted_sets:
+                                hits.append(i)
+                                canonical = canonical or printed
+                                break
+                    if not hits and not wanted_sets:
+                        # Not a recognisable code: old substring fallback.
+                        wanted = normalize_class_code(typed)
+                        hits = [
+                            i for i, t in enumerate(pages_text)
+                            if wanted in normalize_class_code(t.replace("\n", " "))
+                            or wanted.replace("-", "") in re.sub(r"[^A-Z0-9]", "", t.upper())
+                        ]
+                        canonical = wanted if hits else ""
                     if hits:
                         selected = "\n".join(
-                            f"[PAGE {i + 1} - {wanted}]\n{pages_text[i]}" for i in hits
+                            f"[PAGE {i + 1} - {canonical}]\n{pages_text[i]}" for i in hits
                         ).strip()
                         # Also render the page: timetable meaning lives in
                         # the grid layout, exactly like the photo upload
@@ -272,18 +421,19 @@ def extract_document(
                         images = render_pdf_pages_to_vision_images(doc, hits)
                         return DocumentExtraction(
                             text=selected, status="ok", vision_images=images,
-                            target_class=wanted,
+                            target_class=canonical,
                             selected_pages=[i + 1 for i in hits],
                         )
+                    shown = normalize_class_code(typed)
                     return DocumentExtraction(
-                        text="", status="empty", target_class=wanted,
+                        text="", status="empty", target_class=shown,
                         warning=(
-                            f"Class {wanted} was not found in this PDF. "
-                            "Check the class code (for example BCS-SP25-4B) "
-                            "and upload again."
+                            f"Class {shown} was not found in this PDF. "
+                            "Check the class code (for example BCS-SP25-4B; "
+                            "any order of the parts works) and upload again."
                         ),
                     )
-                codes = {normalize_class_code(m) for t in pages_text for m in CLASS_CODE_RE.findall(t)}
+                codes = {c for t in pages_text for c in find_class_codes(t)}
                 if len(doc) >= LARGE_PDF_MIN_PAGES and len(codes) >= LARGE_PDF_MIN_CLASS_CODES:
                     return DocumentExtraction(
                         text="", status="empty",
