@@ -117,11 +117,17 @@ def login(request: Request):
     """Initiates Google OAuth 2.0 Web Flow requesting offline access."""
     try:
         flow = get_oauth_flow()
-        authorization_url, state = flow.authorization_url(
+        auth_kwargs = dict(
             access_type="offline",
             include_granted_scopes="true",
-            prompt="consent"
+            # select_account: always let the user pick WHICH Google account
+            # connects, so Gmail/Calendar match the app account.
+            prompt="consent select_account",
         )
+        hint = (request.session.get("user_email") or "").strip()
+        if hint:
+            auth_kwargs["login_hint"] = hint
+        authorization_url, state = flow.authorization_url(**auth_kwargs)
         request.session["oauth_state"] = state
         if flow.code_verifier:
             # PKCE verifier is a secret: keep it server-side only (keyed by
@@ -202,6 +208,7 @@ def callback(request: Request, db: Session = Depends(get_db)):
 
         token_record.token_expiry = credentials.expiry
         token_record.scope = " ".join(credentials.scopes or [])
+        token_record.google_email = email or None
 
         db.flush()
         key_epoch = (user.settings.encryption_key_epoch if user.settings else 1) or 1
