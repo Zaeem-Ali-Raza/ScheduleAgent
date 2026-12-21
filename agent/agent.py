@@ -419,6 +419,22 @@ def recompute_user_conflicts(db: Session, user: User, settings: Optional[UserSet
     )
     detected_conflicts = csp.detect_conflicts(event_dicts)
 
+    # Drop stale unresolved conflicts that no longer overlap (e.g. an event
+    # was edited, or back-to-back classes 11:40-13:00 / 13:00-14:20 were
+    # once flagged). Ignored conflicts are the user's choice: keep them.
+    detected_pairs = {
+        (min(c.event1_id, c.event2_id), max(c.event1_id, c.event2_id))
+        for c in detected_conflicts
+    }
+    stale = db.query(ScheduleConflict).filter(
+        ScheduleConflict.user_id == user.id,
+        ScheduleConflict.status == "unresolved",
+    ).all()
+    for row in stale:
+        pair = (min(row.event1_id, row.event2_id), max(row.event1_id, row.event2_id))
+        if pair not in detected_pairs:
+            db.delete(row)
+
     for conf in detected_conflicts:
         id_a, id_b = min(conf.event1_id, conf.event2_id), max(conf.event1_id, conf.event2_id)
         existing_conf = db.query(ScheduleConflict).filter(
@@ -449,6 +465,23 @@ def recompute_user_conflicts(db: Session, user: User, settings: Optional[UserSet
                 f"Schedule Clash: {conf.description}",
                 {"resolutions": conf.suggested_resolutions}
             )
+        elif existing_conf.status == "unresolved":
+            ev2 = db.query(ExtractedEvent).filter(ExtractedEvent.id == conf.event2_id).first()
+            if ev2 and ev2.status != "added":
+                ev2.status = "conflict"
+
+    # Events left in 'conflict' status with no remaining unresolved
+    # conflict go back to pending review.
+    db.flush()
+    conflicted_ids = set()
+    for row in db.query(ScheduleConflict).filter(
+        ScheduleConflict.user_id == user.id,
+        ScheduleConflict.status == "unresolved",
+    ).all():
+        conflicted_ids.update((row.event1_id, row.event2_id))
+    for ev in active_events:
+        if ev.status == "conflict" and ev.id not in conflicted_ids:
+            ev.status = "pending"
 
     db.commit()
     return detected_conflicts
