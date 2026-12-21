@@ -12,6 +12,7 @@
         <a href="/api/events/export.ics" class="btn btn-outline btn-sm" title="Import into Google, Apple, or Outlook Calendar">📥 Export .ics</a>
         <button class="btn btn-primary btn-sm" onclick="openAddEventModal()">➕ Add Event</button>
         <button class="btn btn-danger btn-sm" onclick="clearPastEvents()">🧹 Clear Past Events</button>
+        <button class="btn btn-danger btn-sm" onclick="deleteAllEvents()" title="Delete every event, including synced Google Calendar entries">🗑️ Delete All Events</button>
     </div>
 </div>
 
@@ -227,6 +228,27 @@ async function clearPastEvents() {
             setTimeout(() => window.location.reload(), 800);
         } else {
             showToast(data.detail || 'Failed to clear past events', 'error');
+        }
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function deleteAllEvents() {
+    if (!confirm('Delete ALL your events (past and future) from ScheduleAgent? Synced events will also be removed from Google Calendar. This cannot be undone.')) return;
+    const typed = prompt('This deletes everything. Type DELETE to confirm:');
+    if (typed !== 'DELETE') {
+        showToast('Cancelled - nothing was deleted.', 'error');
+        return;
+    }
+    try {
+        const resp = await fetch('/api/events/delete-all', { method: 'POST' });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+            showToast(`Deleted ${data.deleted_count} event(s) (${data.google_calendar_deleted} from Google Calendar)!`, 'success');
+            setTimeout(() => window.location.reload(), 800);
+        } else {
+            showToast(data.detail || 'Failed to delete all events', 'error');
         }
     } catch (e) {
         showToast(e.message, 'error');
