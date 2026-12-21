@@ -111,7 +111,10 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
         "script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com data:; "
-        "img-src 'self' data: https:; "
+        # Images: own assets + data URIs + the two avatar hosts the app
+        # actually uses (ui-avatars.com for password accounts, Google
+        # profile photos for OAuth accounts) - not all of https:.
+        "img-src 'self' data: https://ui-avatars.com https://*.googleusercontent.com; "
         "connect-src 'self'; "
         "object-src 'none'; "
         "base-uri 'self'; "
