@@ -7,6 +7,19 @@ services:
     envVars:
       - key: SECRET_KEY
         generateValue: true
+      # Managed Postgres is REQUIRED in production: without DATABASE_URL
+      # the app falls back to SQLite on the container's ephemeral
+      # filesystem and all data is lost on redeploy/restart.
+      # Create a Render Postgres database and paste its internal
+      # connection string here (sync: false = set it in the dashboard).
+      - key: DATABASE_URL
+        sync: false
+      # Guest Preview / demo data must stay OFF in production.
+      - key: DEMO_MODE
+        value: "false"
+      # HTTPS deployment: secure session cookie.
+      - key: COOKIE_SECURE
+        value: "true"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
