@@ -3,6 +3,28 @@ let currentView = 'month'; // 'month', 'week', 'agenda'
 let calendarEvents = [];
 let activeModalEventId = null;
 
+// Event fields (title/location/course/...) come from email subjects and
+// senders, i.e. attacker-controlled. Everything interpolated into
+// innerHTML below MUST go through escapeHtml (stored-XSS defence, B-08).
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// For values used inside class attributes: keep only safe token chars.
+function safeClassToken(value) {
+    return String(value ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+function safeEventId(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
+
 function formatLocalDate(dateObj) {
     const y = dateObj.getFullYear();
     const m = String(dateObj.getMonth() + 1).padStart(2, '0');
@@ -169,11 +191,11 @@ function renderMonthView(titleEl, container) {
 
         dayEvents.forEach(ev => {
             const isConflict = ev.status === 'conflict';
-            const badgeClass = isConflict ? 'cal-ev-conflict' : `cal-ev-${ev.event_type}`;
+            const badgeClass = isConflict ? 'cal-ev-conflict' : `cal-ev-${safeClassToken(ev.event_type)}`;
             const timePrefix = ev.start_time ? `${formatTime12h(ev.start_time)} ` : '';
             html += `
-                <div class="cal-event-pill ${badgeClass}" onclick="showEventDetailsModal(${ev.id})" title="${ev.title}">
-                    ${isConflict ? '⚠️ ' : ''}${timePrefix}${ev.title}
+                <div class="cal-event-pill ${badgeClass}" onclick="showEventDetailsModal(${safeEventId(ev.id)})" title="${escapeHtml(ev.title)}">
+                    ${isConflict ? '⚠️ ' : ''}${escapeHtml(timePrefix)}${escapeHtml(ev.title)}
                 </div>
             `;
         });
@@ -225,10 +247,10 @@ function renderWeekView(titleEl, container) {
             const startLabel = ev.start_time ? formatTime12h(ev.start_time) : 'All Day';
             const endLabel = ev.end_time ? ` - ${formatTime12h(ev.end_time)}` : '';
             html += `
-                <div class="cal-week-event-card ${isConflict ? 'cal-ev-conflict' : `cal-ev-${ev.event_type}`}" onclick="showEventDetailsModal(${ev.id})">
-                    <div class="cal-ev-time">⏰ ${startLabel}${endLabel}</div>
-                    <div class="cal-ev-title"><strong>${ev.title}</strong></div>
-                    ${ev.location ? `<div class="cal-ev-loc">📍 ${ev.location}</div>` : ''}
+                <div class="cal-week-event-card ${isConflict ? 'cal-ev-conflict' : `cal-ev-${safeClassToken(ev.event_type)}`}" onclick="showEventDetailsModal(${safeEventId(ev.id)})">
+                    <div class="cal-ev-time">⏰ ${escapeHtml(startLabel)}${escapeHtml(endLabel)}</div>
+                    <div class="cal-ev-title"><strong>${escapeHtml(ev.title)}</strong></div>
+                    ${ev.location ? `<div class="cal-ev-loc">📍 ${escapeHtml(ev.location)}</div>` : ''}
                 </div>
             `;
         });
@@ -259,29 +281,30 @@ function renderAgendaView(titleEl, container) {
     sorted.forEach(ev => {
         if (ev.date !== lastDate) {
             lastDate = ev.date;
-            html += `<h4 class="agenda-date-separator">🗓️ ${ev.date}</h4>`;
+            html += `<h4 class="agenda-date-separator">🗓️ ${escapeHtml(ev.date)}</h4>`;
         }
 
         const isConflict = ev.status === 'conflict';
         const startLabel = ev.start_time ? formatTime12h(ev.start_time) : 'All Day';
         const endLabel = ev.end_time ? formatTime12h(ev.end_time) : '';
         html += `
-        <div class="agenda-item card ${isConflict ? 'border-danger' : ''}" onclick="showEventDetailsModal(${ev.id})">
+        <div class="agenda-item card ${isConflict ? 'border-danger' : ''}" onclick="showEventDetailsModal(${safeEventId(ev.id)})">
             <div class="agenda-time">
-                ${startLabel}<br>
-                <small>${endLabel}</small>
+                ${escapeHtml(startLabel)}<br>
+                <small>${escapeHtml(endLabel)}</small>
             </div>
             <div class="agenda-content">
                 <div class="badge-group">
-                    <span class="badge badge-${ev.event_type}">${ev.event_type}</span>
-                    ${ev.course ? `<span class="badge badge-course">${ev.course}</span>` : ''}
+                    <span class="badge badge-${safeClassToken(ev.event_type)}">${escapeHtml(ev.event_type)}</span>
+                    ${ev.course ? `<span class="badge badge-course">${escapeHtml(ev.course)}</span>` : ''}
                     ${isConflict ? '<span class="badge badge-high">⚠️ CSP Clash</span>' : ''}
                 </div>
-                <h3>${ev.title}</h3>
-                ${ev.location ? `<p class="agenda-venue">📍 ${ev.location}</p>` : ''}
+                <h3>${escapeHtml(ev.title)}</h3>
+                ${ev.location ? `<p class="agenda-venue">📍 ${escapeHtml(ev.location)}</p>` : ''}
+                ${ev.description ? `<p class="agenda-desc">${escapeHtml(ev.description)}</p>` : ''}
             </div>
             <div class="agenda-status">
-                <span class="badge badge-${ev.status}">${ev.status}</span>
+                <span class="badge badge-${safeClassToken(ev.status)}">${escapeHtml(ev.status)}</span>
             </div>
         </div>
         `;
