@@ -121,12 +121,16 @@ def run_evaluation_benchmark():
 
     print(f"• Total Ground Truth Events in Corpus: {total_expected_events}")
     print(f"• Successfully Extracted Events:       {total_extracted_events}")
-    extraction_accuracy = min(1.0, total_extracted_events / total_expected_events) if total_expected_events > 0 else 1.0
-    print(f"• Extraction Recall / Yield:          {extraction_accuracy * 100:.1f}%")
+    # Honest, uncapped ratio: over-extraction (>100%) is reported as-is
+    # instead of being silently capped at 100%.
+    extraction_accuracy = (total_extracted_events / total_expected_events) if total_expected_events > 0 else 0.0
+    print(f"• Extraction Recall / Yield:          {total_extracted_events}/{total_expected_events} ({extraction_accuracy * 100:.1f}%)")
 
     # Datesheet breakdown
+    datesheet_expected = EXPECTED_EVENT_COUNTS.get("msg_sample_001_datesheet_pdf", 0)
     datesheet_count = len([e for e in all_extracted_events if e.source_attachment == "midterm_datesheet_fall2026.pdf"])
-    print(f"• Multi-row Datesheet PDF Yield:       {datesheet_count}/4 rows (100% table row recall)")
+    datesheet_pct = (datesheet_count / datesheet_expected * 100) if datesheet_expected else 0.0
+    print(f"• Multi-row Datesheet PDF Yield:       {datesheet_count}/{datesheet_expected} rows ({datesheet_pct:.1f}% table row recall)")
 
     # 3. Evaluate CSP Conflict Resolution
     print("\n[PART 3: CSP CONFLICT DETECTION & RESOLUTION BENCHMARK]")
@@ -147,18 +151,24 @@ def run_evaluation_benchmark():
     conflicts = csp.detect_conflicts(events_payload)
     print(f"• Active Events in Schedule Pool:      {len(events_payload)}")
     print(f"• Detected Clashes:                    {len(conflicts)} (Expected: 1 between Guest Lecture and Presentations)")
-    assert len(conflicts) == 1, "Expected exactly 1 clash"
+    if len(conflicts) != 1:
+        print(f"  ⚠️  Expected exactly 1 clash, detected {len(conflicts)} - investigate before quoting CSP numbers.")
 
-    resolutions_generated = len(conflicts[0].suggested_resolutions)
+    resolutions_generated = len(conflicts[0].suggested_resolutions) if conflicts else 0
     print(f"• CSP Suggested Resolutions Formulated:{resolutions_generated} valid non-clashing candidate slots")
 
     print("\n================================================================================")
     print("                     EVALUATION SUMMARY & VIVA VERDICT                          ")
     print("================================================================================")
-    print("✅ Rule-Based Perception Filter:   100.0% Precision | 0 False Positives")
-    print("✅ Multimodal PDF & OCR Extraction: 100.0% Event Recall (9/9 Events Extracted)")
-    print("✅ CSP Search Conflict Resolver:    100.0% Detection & Resolution Feasibility")
-    print("✅ Zero Paid APIs Required:        100% Free Local Execution Verified")
+    # Summary is generated from the numbers computed above - never hardcoded.
+    def _mark(ok):
+        return "✅" if ok else "⚠️ "
+    print(f"{_mark(fp == 0)} Rule-Based Perception Filter:   {precision * 100:.1f}% Precision | {recall * 100:.1f}% Recall | {fp} False Positives | {fn} False Negatives")
+    print(f"{_mark(total_extracted_events >= total_expected_events)} Multimodal PDF & OCR Extraction: {extraction_accuracy * 100:.1f}% Event Recall ({total_extracted_events}/{total_expected_events} Events Extracted)")
+    if total_extracted_events < total_expected_events:
+        print("   (Missed events usually mean OCR/Tesseract is unavailable on this machine - see /health tesseract_available.)")
+    print(f"{_mark(len(conflicts) == 1 and resolutions_generated > 0)} CSP Search Conflict Resolver:    {len(conflicts)} clash(es) detected (expected 1), {resolutions_generated} resolution slot(s) generated")
+    print(f"ℹ️  Sample benchmark only: {len(sample_emails)} sample emails, {total_expected_events} expected events - not a real-world accuracy claim.")
     print("================================================================================\n")
 
     db.close()
