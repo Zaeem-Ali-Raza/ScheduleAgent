@@ -19,12 +19,96 @@ from app.auth import get_oauth_flow, get_current_user
 from app.security import (
     register_user_session, record_security_event, verify_csrf_token,
     hash_password, verify_password, rotate_session_for_login,
+    rate_limiter, extract_client_ip, revoke_all_user_sessions,
+    send_verification_email, send_password_reset_email,
+    peek_auth_token, consume_auth_token,
+    TOKEN_PURPOSE_EMAIL_VERIFY, TOKEN_PURPOSE_PASSWORD_RESET,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 # Fallback store keyed by OAuth state in case cookies differ between 127.0.0.1 and localhost
 _PENDING_CODE_VERIFIERS: dict[str, str] = {}
+
+
+def _google_email_is_verified(user_info: dict) -> bool:
+    for key in ("verified_email", "email_verified"):
+        value = user_info.get(key)
+        if value is True or (isinstance(value, str) and value.lower() == "true"):
+            return True
+    return False
+
+
+def resolve_google_signin_user(db: Session, user_info: dict, request: Optional[Request] = None):
+    """Map a Google profile to a local account, linking when safe.
+
+    Returns (user, action) where action is 'created', 'existing', 'linked',
+    'unverified_email' or 'missing_email' (user is None for the last two).
+
+    Account-linking rule (pre-hijack defence): a Google sign-in whose
+    *verified* email matches an existing email/password account is attached
+    to that account (google_id + verified flag) instead of creating a
+    duplicate. An *unverified* Google email is never linked and never signs
+    in, because whoever controls that unverified address could otherwise
+    take over / pre-create someone else's account.
+    """
+    email = (user_info.get("email") or "").strip().lower()
+    if not email:
+        return None, "missing_email"
+    google_id = str(user_info.get("id") or user_info.get("sub") or "") or None
+    name = user_info.get("name") or email.split("@")[0]
+    picture = user_info.get("picture")
+
+    if not _google_email_is_verified(user_info):
+        existing = db.query(User).filter(User.email == email).first()
+        record_security_event(
+            db, existing.id if existing else None,
+            "oauth_unverified_email_rejected", "warning",
+            {"email": email}, request=request,
+        )
+        return None, "unverified_email"
+
+    user = None
+    if google_id:
+        user = db.query(User).filter(User.google_id == google_id).first()
+    if user is not None:
+        action = "existing"
+    else:
+        user = db.query(User).filter(User.email == email).first()
+        if user is not None:
+            action = "linked" if user.password_hash else "existing"
+        else:
+            user = User(email=email, name=name, avatar_url=picture)
+            db.add(user)
+            db.flush()
+            db.add(UserSettings(user_id=user.id))
+            action = "created"
+
+    if google_id:
+        user.google_id = google_id
+    # A verified Google email counts as a verified account email.
+    if not user.email_verified:
+        user.email_verified = True
+        user.email_verified_at = datetime.utcnow()
+    if picture:
+        user.avatar_url = picture
+    if action == "created" or not user.name:
+        user.name = name
+    # Query directly (after flush; sessions run with autoflush off): a
+    # just-added settings row is not yet visible on the relationship.
+    db.flush()
+    if db.query(UserSettings).filter(UserSettings.user_id == user.id).first() is None:
+        db.add(UserSettings(user_id=user.id))
+    db.flush()
+
+    if action == "linked":
+        record_security_event(
+            db, user.id, "oauth_account_linked", "info",
+            {"method": "google_oauth", "email": email,
+             "linked_to_password_account": True},
+            request=request,
+        )
+    return user, action
 
 
 @router.get("/login")
@@ -96,23 +180,18 @@ def callback(request: Request, db: Session = Depends(get_db)):
             return RedirectResponse("/?error=Failed%20to%20fetch%20Google%20user%20profile")
 
         user_info = userinfo_resp.json()
-        email = user_info.get("email")
-        name = user_info.get("name") or email.split("@")[0]
-        picture = user_info.get("picture")
+        email = (user_info.get("email") or "").strip().lower()
 
-        # Find or create user
-        user = db.query(User).filter(User.email == email).first()
-        if not user:
-            user = User(email=email, name=name, avatar_url=picture)
-            db.add(user)
-            db.flush()
-            
-            # Create default settings
-            settings = UserSettings(user_id=user.id)
-            db.add(settings)
-        else:
-            user.name = name
-            user.avatar_url = picture
+        # Find, create, or safely link the local account (see helper).
+        user, link_action = resolve_google_signin_user(db, user_info, request=request)
+        if user is None:
+            if link_action == "unverified_email":
+                msg = ("Google could not verify this email address, so sign-in was "
+                       "refused for your security. Verify the email with Google, "
+                       "or sign in with your email & password.")
+            else:
+                msg = "Google did not return an email address for this account."
+            return RedirectResponse(f"/?error={quote(msg)}")
 
         # Save or update OAuth tokens
         token_record = db.query(OAuthToken).filter(OAuthToken.user_id == user.id).first()
@@ -148,7 +227,7 @@ def callback(request: Request, db: Session = Depends(get_db)):
         request.session["user_email"] = user.email
         request.session["user_name"] = user.name
         register_user_session(db, user, request)
-        record_security_event(db, user.id, "auth_login", "info", {"method": "google_oauth", "email": email}, request=request)
+        record_security_event(db, user.id, "auth_login", "info", {"method": "google_oauth", "email": email, "account_action": link_action}, request=request)
 
         return RedirectResponse("/dashboard", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -291,6 +370,7 @@ def register_account(
         name=clean_name,
         avatar_url=avatar,
         password_hash=hash_password(password),
+        email_verified=False,
     )
     db.add(user)
     db.flush()
@@ -305,13 +385,31 @@ def register_account(
     ))
     db.commit()
 
-    # Rotate session + CSRF on login (fixation defence)
+    # Verification email (best effort; skipped silently if SMTP is unset).
+    verification_sent = False
+    try:
+        verification_sent = send_verification_email(db, user)
+    except Exception:
+        verification_sent = False
+    record_security_event(
+        db, user.id, "auth_register", "info",
+        {"method": "email_password", "email": clean_email,
+         "verification_email_sent": verification_sent},
+        request=request,
+    )
+
+    if config.REQUIRE_EMAIL_VERIFICATION:
+        # Enforcement on: no session until the emailed link is opened.
+        msg = ("Account created. Please open the verification link sent to "
+               "your email, then sign in.")
+        return RedirectResponse(f"/?info={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+    # Default (enforcement off): existing behaviour, straight to dashboard.
     rotate_session_for_login(request)
     request.session["user_id"] = user.id
     request.session["user_email"] = user.email
     request.session["user_name"] = user.name
     register_user_session(db, user, request)
-    record_security_event(db, user.id, "auth_register", "info", {"method": "email_password", "email": clean_email}, request=request)
 
     return RedirectResponse("/dashboard", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -333,6 +431,14 @@ def password_login(
         record_security_event(db, user.id if user else None, "auth_login_failed", "warning", {"email": clean_email[:80]}, request=request)
         return RedirectResponse("/?error=Invalid%20email%20or%20password.", status_code=status.HTTP_303_SEE_OTHER)
 
+    if config.REQUIRE_EMAIL_VERIFICATION and not user.email_verified and not user.google_id:
+        # Google-linked accounts count as verified; password-only accounts
+        # must open the verification link first (resend form is on login).
+        record_security_event(db, user.id, "auth_login_blocked_unverified", "warning", {"email": clean_email}, request=request)
+        msg = ("Please verify your email first. Use 'Resend verification "
+               "email' below if the link has expired.")
+        return RedirectResponse(f"/?error={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
     # Rotate session + CSRF on login (fixation defence)
     rotate_session_for_login(request)
     request.session["user_id"] = user.id
@@ -342,3 +448,130 @@ def password_login(
     record_security_event(db, user.id, "auth_login", "info", {"method": "email_password", "email": clean_email}, request=request)
 
     return RedirectResponse("/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+
+
+# =============================================================================
+# Email verification & password reset
+# =============================================================================
+
+def _account_mail_rate_limited(request: Request, action: str, email: str) -> bool:
+    """Max 3 verification/reset emails per hour per (IP, email)."""
+    key = f"{action}:{extract_client_ip(request)}:{email}"
+    allowed, _retry = rate_limiter.check(key, 3, 3600)
+    return not allowed
+
+
+@router.get("/verify-email")
+def verify_email(request: Request, token: str = "", db: Session = Depends(get_db)):
+    """Consume an email-verification link (single-use, expiring)."""
+    user = consume_auth_token(db, token, TOKEN_PURPOSE_EMAIL_VERIFY)
+    if not user:
+        msg = ("This verification link is invalid or has expired. "
+               "Use 'Resend verification email' to get a new one.")
+        return RedirectResponse(f"/?error={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+    if not user.email_verified:
+        user.email_verified = True
+        user.email_verified_at = datetime.utcnow()
+        db.commit()
+    record_security_event(db, user.id, "email_verified", "info", {"email": user.email}, request=request)
+    msg = "Email verified. You can now sign in."
+    return RedirectResponse(f"/?info={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/resend-verification")
+def resend_verification(
+    request: Request,
+    email: str = Form(...),
+    csrf_token: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+):
+    """Resend the verification email. Enumeration-safe: same response always."""
+    verify_csrf_token(request, csrf_token)
+    clean_email = (email or "").strip().lower()
+    if not _account_mail_rate_limited(request, "resend_verification", clean_email):
+        user = db.query(User).filter(User.email == clean_email).first()
+        if user and not user.email_verified:
+            try:
+                send_verification_email(db, user)
+            except Exception:
+                pass
+            record_security_event(db, user.id, "email_verification_resent", "info", {"email": clean_email}, request=request)
+    msg = "If that account needs verification, a new link has been sent to its email."
+    return RedirectResponse(f"/?info={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/forgot-password")
+def forgot_password(
+    request: Request,
+    email: str = Form(...),
+    csrf_token: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+):
+    """Request a password-reset email. Enumeration-safe: same response always."""
+    verify_csrf_token(request, csrf_token)
+    clean_email = (email or "").strip().lower()
+    if not _account_mail_rate_limited(request, "forgot_password", clean_email):
+        user = db.query(User).filter(User.email == clean_email).first()
+        if user and user.password_hash:
+            try:
+                send_password_reset_email(db, user)
+            except Exception:
+                pass
+            record_security_event(db, user.id, "password_reset_requested", "info", {"email": clean_email}, request=request)
+    msg = "If an account exists for that email, a password reset link has been sent."
+    return RedirectResponse(f"/?info={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+def _reset_templates():
+    from fastapi.templating import Jinja2Templates
+    from app.config import BASE_DIR
+    return Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+@router.get("/reset-password")
+def reset_password_page(request: Request, token: str = "", db: Session = Depends(get_db)):
+    """Show the choose-a-new-password form for a valid reset link."""
+    from app.security import get_or_create_csrf_token
+    valid = peek_auth_token(db, token, TOKEN_PURPOSE_PASSWORD_RESET) is not None
+    return _reset_templates().TemplateResponse(
+        request=request,
+        name="reset_password.html",
+        context={
+            "token": token if valid else "",
+            "valid": valid,
+            "csrf_token": get_or_create_csrf_token(request),
+            "error": None if valid else "This reset link is invalid or has expired. Request a new one from the sign-in page.",
+        },
+    )
+
+
+@router.post("/reset-password")
+def reset_password(
+    request: Request,
+    token: str = Form(...),
+    password: str = Form(...),
+    csrf_token: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+):
+    """Consume the reset token, set the new password, revoke all sessions."""
+    verify_csrf_token(request, csrf_token)
+    if len(password or "") < 6:
+        msg = "Password must be at least 6 characters."
+        return RedirectResponse(
+            f"/auth/reset-password?token={quote(token)}&error={quote(msg)}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    user = consume_auth_token(db, token, TOKEN_PURPOSE_PASSWORD_RESET)
+    if not user:
+        msg = "This reset link is invalid or has expired. Request a new one."
+        return RedirectResponse(f"/?error={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+    user.password_hash = hash_password(password)
+    db.commit()
+    revoked = revoke_all_user_sessions(db, user.id)
+    record_security_event(
+        db, user.id, "password_reset_completed", "warning",
+        {"email": user.email, "sessions_revoked": revoked}, request=request,
+    )
+    request.session.clear()
+    msg = "Password updated. Please sign in with your new password."
+    return RedirectResponse(f"/?info={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
