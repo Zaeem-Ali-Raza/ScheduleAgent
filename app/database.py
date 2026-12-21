@@ -28,6 +28,12 @@ def ensure_sqlite_migrations():
     migrations = {
         "users": {
             "password_hash": "VARCHAR(255)",
+            "google_id": "VARCHAR(255)",
+            # Existing rows are grandfathered as verified (DEFAULT TRUE) so an
+            # upgrade never locks current users out; new signups are created
+            # with email_verified=False by the ORM model default.
+            "email_verified": "BOOLEAN DEFAULT 1" if is_sqlite else "BOOLEAN DEFAULT TRUE",
+            "email_verified_at": "TIMESTAMP",
         },
         "settings": {
             "pin_hash": "VARCHAR(255)",
