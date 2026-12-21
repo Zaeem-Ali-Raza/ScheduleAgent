@@ -24,6 +24,7 @@ from agent.rules import RelevanceFilter
 from agent.extractor import ScheduleExtractor, ExtractedEventCandidate
 from agent.utility import UtilityEngine
 from agent.csp import ScheduleCSP
+from app.auth import google_account_mismatch
 
 
 def compute_dedupe_hash(title: str, date: str, start_time: str = "", course: str = "") -> str:
@@ -137,6 +138,15 @@ def run_agent_cycle(user_id: int, db: Session) -> Dict[str, Any]:
     encrypt_at_rest = True if settings.encrypt_pii_at_rest is None else bool(settings.encrypt_pii_at_rest)
     strict_guard = True if settings.strict_prompt_guard is None else bool(settings.strict_prompt_guard)
     cycle_id = f"cycle_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
+
+    mismatch = google_account_mismatch(user, db)
+    if mismatch:
+        log_agent_stage(db, user.id, cycle_id, "perception", "error", mismatch)
+        return {
+            "processed_emails": 0, "new_events": 0, "conflicts": 0,
+            "cycle_id": cycle_id, "status": "google_account_mismatch",
+            "error": mismatch,
+        }
 
     log_agent_stage(db, user.id, cycle_id, "perception", "info", f"Starting Agent Cycle for user {user.email}")
     record_security_event(db, user.id, "agent_scan_started", "info", {"cycle_id": cycle_id})
