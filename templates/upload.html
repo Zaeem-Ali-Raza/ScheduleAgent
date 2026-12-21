@@ -64,6 +64,12 @@
       <input type="text" id="upload-subject" class="form-control" placeholder="e.g., Final Datesheet / Lab Schedule">
     </div>
 
+    <div class="form-group" style="margin-bottom: 0.75rem;">
+      <label class="form-label" for="upload-class-section">Your Class / Section (for full timetable PDF)</label>
+      <input type="text" id="upload-class-section" class="form-control" placeholder="e.g., BCS-SP25-4B">
+      <p class="text-muted" style="font-size: 0.82rem; margin-top: 0.3rem;">If the PDF contains all classes, enter your class so only your page is read.</p>
+    </div>
+
     <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem; font-size: 0.9rem;">
       <label style="display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer;">
         <input type="checkbox" id="upload-save-cal" checked>
@@ -191,6 +197,7 @@ async function submitUploadTest() {
   const formData = new FormData();
   formData.append('file', selectedFile);
   formData.append('subject', document.getElementById('upload-subject').value || '');
+  formData.append('class_section', document.getElementById('upload-class-section').value.trim());
   formData.append('save_to_calendar', document.getElementById('upload-save-cal').checked ? 'true' : 'false');
   formData.append('sync_to_google', document.getElementById('upload-sync-google').checked ? 'true' : 'false');
 
@@ -294,9 +301,13 @@ function renderUploadResults(data) {
   if (data.security_status) {
     summaryEl.appendChild(createBadge(`🛡️ Security: ${data.security_status}`, 'badge-info'));
   }
-  if (data.ocr_warning) {
-    summaryEl.appendChild(createBadge(`⚠️ ${data.ocr_warning}`, 'badge-high'));
-    showToast(data.ocr_warning, 'error');
+  const warnText = data.warning || data.ocr_warning;
+  if (warnText) {
+    summaryEl.appendChild(createBadge(`⚠️ ${warnText}`, 'badge-high'));
+    showToast(warnText, 'error');
+  }
+  if (data.class_section && data.selected_pages && data.selected_pages.length) {
+    summaryEl.appendChild(createBadge(`🎓 ${data.class_section} • Page ${data.selected_pages.join(', ')}`, 'badge-info'));
   }
   if (data.saved_count > 0) {
     summaryEl.appendChild(createBadge(`💾 Saved: ${data.saved_count}`, 'badge-medium'));
