@@ -7,16 +7,18 @@ from fastapi.responses import RedirectResponse, JSONResponse
 from sqlalchemy.orm import Session
 import httpx
 
+from app import config
 from app.config import (
     CREDENTIALS_FILE, OAUTH_REDIRECT_URI, GOOGLE_SCOPES,
-    DEMO_MODE, encrypt_token, decrypt_token
+    encrypt_token, decrypt_token,
+    encrypt_access_token, decrypt_access_token,
 )
 from app.database import get_db
 from app.models import User, OAuthToken, UserSettings, AgentLog, UserSession
 from app.auth import get_oauth_flow, get_current_user
 from app.security import (
     register_user_session, record_security_event, verify_csrf_token,
-    hash_password, verify_password
+    hash_password, verify_password, rotate_session_for_login,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -37,7 +39,9 @@ def login(request: Request):
         )
         request.session["oauth_state"] = state
         if flow.code_verifier:
-            request.session["oauth_code_verifier"] = flow.code_verifier
+            # PKCE verifier is a secret: keep it server-side only (keyed by
+            # the opaque state), never in the readable session cookie.
+            # NOTE: in-memory store assumes a single app instance.
             if len(_PENDING_CODE_VERIFIERS) >= 100:
                 _PENDING_CODE_VERIFIERS.clear()
             _PENDING_CODE_VERIFIERS[state] = flow.code_verifier
@@ -63,9 +67,10 @@ def callback(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse("/?error=Missing%20authorization%20code")
 
     session_state = request.session.pop("oauth_state", None)
-    code_verifier = request.session.pop("oauth_code_verifier", None)
+    # Verifier lives only in the server-side store (see /auth/login).
+    request.session.pop("oauth_code_verifier", None)  # legacy cookie cleanup
     fallback_verifier = _PENDING_CODE_VERIFIERS.pop(state, None) if state else None
-    code_verifier = code_verifier or fallback_verifier
+    code_verifier = fallback_verifier
 
     # Enforce OAuth state CSRF validation against session or pending server state store
     if not state or (session_state and state != session_state) or (not session_state and not fallback_verifier):
@@ -115,12 +120,13 @@ def callback(request: Request, db: Session = Depends(get_db)):
             token_record = OAuthToken(user_id=user.id)
             db.add(token_record)
 
-        token_record.access_token = credentials.token
         token_record.token_expiry = credentials.expiry
         token_record.scope = " ".join(credentials.scopes or [])
 
         db.flush()
         key_epoch = (user.settings.encryption_key_epoch if user.settings else 1) or 1
+        # Access token encrypted at rest, same as the refresh token.
+        token_record.access_token = encrypt_access_token(credentials.token, epoch=key_epoch)
 
         if credentials.refresh_token:
             token_record.encrypted_refresh_token = encrypt_token(credentials.refresh_token, epoch=key_epoch)
@@ -136,6 +142,8 @@ def callback(request: Request, db: Session = Depends(get_db)):
         db.commit()
 
         # Set session & register tracked session record
+        # Rotate session + CSRF on login (fixation defence)
+        rotate_session_for_login(request)
         request.session["user_id"] = user.id
         request.session["user_email"] = user.email
         request.session["user_name"] = user.name
@@ -177,16 +185,26 @@ def disconnect_and_delete_data(
     user_email = user.email
     token_record = db.query(OAuthToken).filter(OAuthToken.user_id == user.id).first()
     if token_record:
-        # Attempt to revoke token at Google
-        try:
-            if token_record.access_token:
+        # Attempt to revoke tokens at Google (decrypt first; send the token
+        # in the POST body, never in the URL where it could be logged).
+        epoch = (user.settings.encryption_key_epoch if user.settings else 1) or 1
+        tokens_to_revoke = [
+            decrypt_access_token(token_record.access_token, epoch=epoch),
+            decrypt_token(token_record.encrypted_refresh_token, epoch=epoch)
+            if token_record.encrypted_refresh_token else "",
+        ]
+        for plain_token in tokens_to_revoke:
+            if not plain_token:
+                continue
+            try:
                 httpx.post(
-                    f"https://oauth2.googleapis.com/revoke?token={token_record.access_token}",
+                    "https://oauth2.googleapis.com/revoke",
+                    data={"token": plain_token},
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     timeout=5.0
                 )
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     # Delete user from DB (cascades to all tokens, emails, events, settings)
     db.delete(user)
@@ -199,7 +217,21 @@ def disconnect_and_delete_data(
 
 @router.get("/demo-login")
 def demo_login(request: Request, db: Session = Depends(get_db)):
-    """Launches a sandboxed Guest Preview workspace with realistic sample schedules."""
+    """Launches a sandboxed Guest Preview workspace with realistic sample schedules.
+
+    Guest preview is a shared workspace, so it is only available when the
+    operator explicitly enables DEMO_MODE (local/viva demo). In production
+    (DEMO_MODE=false, the default) this endpoint is disabled.
+    """
+    if not config.DEMO_MODE:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "detail": "Guest preview is disabled on this deployment. "
+                          "Please sign in with Google or an email account. "
+                          "(Operators: set DEMO_MODE=true only for local/demo use.)"
+            },
+        )
     demo_email = "preview@scheduleagent.app"
     user = db.query(User).filter(User.email == demo_email).first()
     if not user:
@@ -214,6 +246,8 @@ def demo_login(request: Request, db: Session = Depends(get_db)):
         db.add(settings)
         db.commit()
 
+    # Rotate session + CSRF on login (fixation defence)
+    rotate_session_for_login(request)
     request.session["user_id"] = user.id
     request.session["user_email"] = user.email
     request.session["user_name"] = user.name
@@ -271,6 +305,8 @@ def register_account(
     ))
     db.commit()
 
+    # Rotate session + CSRF on login (fixation defence)
+    rotate_session_for_login(request)
     request.session["user_id"] = user.id
     request.session["user_email"] = user.email
     request.session["user_name"] = user.name
@@ -297,6 +333,8 @@ def password_login(
         record_security_event(db, user.id if user else None, "auth_login_failed", "warning", {"email": clean_email[:80]}, request=request)
         return RedirectResponse("/?error=Invalid%20email%20or%20password.", status_code=status.HTTP_303_SEE_OTHER)
 
+    # Rotate session + CSRF on login (fixation defence)
+    rotate_session_for_login(request)
     request.session["user_id"] = user.id
     request.session["user_email"] = user.email
     request.session["user_name"] = user.name
