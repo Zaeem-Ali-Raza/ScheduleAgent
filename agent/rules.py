@@ -19,21 +19,31 @@ class FilterResult:
     negative_signals: List[str] = field(default_factory=list)
 
 
-# Date & Time regex patterns
+# Date & Time regex patterns (English + Roman Urdu)
 DATE_REGEX = re.compile(
     r'(\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b)|'                                  # 2026-12-05
     r'(\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b)|'                                  # 05/12/2026
     r'(\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}\b)|' # Dec 05
     r'(\b\d{1,2}\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)|' # 05 December
     r'(\b(next|this|upcoming|on)?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)|' # next/on Monday
-    r'(\b(today|tomorrow|tonight)\b)',                                        # today/tomorrow
+    r'(\b(today|tomorrow|tonight)\b)|'                                        # today/tomorrow
+    r'(\b(aaj|kal|parso|parson)\b)',                                          # Roman Urdu: aaj/kal/parso
     re.IGNORECASE
 )
 
 TIME_REGEX = re.compile(
-    r'\b(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))\b',
+    r'\b(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))\b|'                 # 9:30 AM / 10 AM
+    r'\b\d{1,2}(?::\d{2})?\s*baj(?:e|ay|ey)\b|'                              # Roman Urdu: 3 baje / 3:30 baje
+    r'\b(subah|dopahar|shaam|sham|raat)\s+(?:ko\s+)?\d{1,2}(?::\d{2})?\b',    # subah 9 / shaam 5
     re.IGNORECASE
 )
+
+# Roman Urdu schedule keywords, always active (even with custom user keywords)
+ROMAN_URDU_KEYWORDS = [
+    "imtihan", "class hai", "lecture hai", "quiz hai", "meeting hai",
+    "test hai", "paper hai", "jama karwana", "jama karwani",
+    "assignment jama", "deadline hai", "mulaqat",
+]
 
 NEGATIVE_KEYWORDS = [
     "unsubscribe", "discount", "50% off", "sale", "promo code", "black friday",
@@ -80,6 +90,14 @@ class RelevanceFilter:
         else:
             self.keywords = default_keywords
             self.trusted_senders = default_trusted
+
+        # Roman Urdu keywords are always on top of the configured list so
+        # notices like "Kal 3 baje meeting hai" / "imtihan hai" are relevant
+        # even when a user has customised their English keywords.
+        existing = {k.lower().strip() for k in self.keywords}
+        for kw in ROMAN_URDU_KEYWORDS:
+            if kw not in existing:
+                self.keywords.append(kw)
 
     def evaluate(self, email: PerceivedEmail) -> FilterResult:
         full_text = f"{email.subject}\n{email.snippet}\n{email.body_text}"
@@ -134,7 +152,7 @@ class RelevanceFilter:
         if email.attachments:
             for att in email.attachments:
                 att_text = f"{att.filename} {att.extracted_text}".lower()
-                if any(k in att_text for k in ["datesheet", "timetable", "exam", "schedule", "course", "date", "time"]):
+                if any(k in att_text for k in ["datesheet", "timetable", "exam", "imtihan", "schedule", "course", "date", "time", "baje", "kal", "parso"]):
                     has_schedule_att = True
                     break
             if has_schedule_att:
