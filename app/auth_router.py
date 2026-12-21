@@ -22,6 +22,7 @@ from app.security import (
     rate_limiter, extract_client_ip, revoke_all_user_sessions,
     send_verification_email, send_password_reset_email,
     peek_auth_token, consume_auth_token,
+    login_lockout_remaining_seconds, record_failed_login, reset_login_lockout,
     TOKEN_PURPOSE_EMAIL_VERIFY, TOKEN_PURPOSE_PASSWORD_RESET,
 )
 
@@ -426,10 +427,37 @@ def password_login(
     verify_csrf_token(request, csrf_token)
 
     clean_email = (email or "").strip().lower()
+    # Per-account lockout first: even the correct password is refused while
+    # locked. Tracked for unknown addresses too, and the message never says
+    # whether the account exists (enumeration-safe).
+    retry_after = login_lockout_remaining_seconds(db, clean_email)
+    if retry_after:
+        minutes = max(1, (retry_after + 59) // 60)
+        record_security_event(db, None, "auth_login_locked", "warning",
+                              {"email": clean_email[:80], "retry_after_seconds": retry_after},
+                              request=request)
+        msg = (f"Too many failed sign-in attempts. Please try again in "
+               f"about {minutes} minute{'s' if minutes != 1 else ''}, or use "
+               f"'Forgot password?' to reset your password.")
+        return RedirectResponse(f"/?error={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
+
     user = db.query(User).filter(User.email == clean_email).first()
     if not user or not user.password_hash or not verify_password(password or "", user.password_hash):
+        locked, lock_seconds = record_failed_login(db, clean_email)
+        db.commit()
         record_security_event(db, user.id if user else None, "auth_login_failed", "warning", {"email": clean_email[:80]}, request=request)
+        if locked:
+            record_security_event(db, user.id if user else None, "auth_account_locked", "warning",
+                                  {"email": clean_email[:80], "lock_seconds": lock_seconds},
+                                  request=request)
+        # Same response whether the email exists or not, locked or not:
+        # the lock only becomes visible on the NEXT attempt, identically
+        # for real and unknown addresses.
         return RedirectResponse("/?error=Invalid%20email%20or%20password.", status_code=status.HTTP_303_SEE_OTHER)
+
+    # Correct password: clear the failure counter before anything else.
+    reset_login_lockout(db, clean_email)
+    db.commit()
 
     if config.REQUIRE_EMAIL_VERIFICATION and not user.email_verified and not user.google_id:
         # Google-linked accounts count as verified; password-only accounts
@@ -566,6 +594,9 @@ def reset_password(
         msg = "This reset link is invalid or has expired. Request a new one."
         return RedirectResponse(f"/?error={quote(msg)}", status_code=status.HTTP_303_SEE_OTHER)
     user.password_hash = hash_password(password)
+    # A proven mailbox owner should not stay locked out by an attacker's
+    # failed attempts.
+    reset_login_lockout(db, user.email)
     db.commit()
     revoked = revoke_all_user_sessions(db, user.id)
     record_security_event(
