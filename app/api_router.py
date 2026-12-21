@@ -261,7 +261,7 @@ def trigger_scan(user: User = Depends(get_current_user), db: Session = Depends(g
                 },
             )
         raise
-    if isinstance(result, dict) and result.get("status") == "google_not_connected":
+    if isinstance(result, dict) and result.get("status") in ("google_not_connected", "google_account_mismatch"):
         message = result.get("error") or result.get("detail") or (
             "Google account is not connected. Connect Google "
             "(Sign in with Google) before scanning your inbox."
