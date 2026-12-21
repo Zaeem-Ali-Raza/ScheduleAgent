@@ -1225,6 +1225,7 @@ async def test_file_upload(
     request: Request,
     file: UploadFile = File(...),
     subject: Optional[str] = Form("Uploaded Schedule Document"),
+    class_section: Optional[str] = Form(""),
     save_to_calendar: bool = Form(False),
     sync_to_google: bool = Form(False),
     user: User = Depends(get_current_user),
@@ -1264,11 +1265,21 @@ async def test_file_upload(
     # Vision reads the document, there is no failure to warn about.
     ocr_status = "ok"
     vision_images = []
+    document_warning = ""
+    selected_pages = []
+    resolved_class = (class_section or "").strip()
     try:
-        from agent.perception import extract_text_and_vision_images
-        extracted_text, ocr_status, vision_images = extract_text_and_vision_images(
-            str(temp_file_path), val.detected_type
+        from agent.perception import extract_document
+        doc_result = extract_document(
+            str(temp_file_path), val.detected_type,
+            target_class=resolved_class, hint_text=subject or "",
         )
+        extracted_text, ocr_status, vision_images = (
+            doc_result.text, doc_result.status, doc_result.vision_images
+        )
+        document_warning = doc_result.warning
+        selected_pages = doc_result.selected_pages
+        resolved_class = doc_result.target_class or resolved_class
     except Exception:
         extracted_text = extract_text_from_file(str(temp_file_path), val.detected_type)
         if not extracted_text and (val.detected_type or "").startswith("image/"):
@@ -1327,8 +1338,12 @@ async def test_file_upload(
                 extracted_text=safe_text,
                 ocr_status=ocr_status,
                 vision_images=vision_images,
+                warning=document_warning,
+                target_class=resolved_class,
+                selected_pages=selected_pages,
             )
-        ]
+        ],
+        target_class=resolved_class,
     )
 
     # 4. Run Extractor (Gemini text/vision + fallback rules) & Utility scoring
@@ -1358,6 +1373,10 @@ async def test_file_upload(
             "No readable text was found in this file. If it is a photo or "
             "scanned document, try a clearer, well-lit image."
         )
+    if document_warning:
+        # e.g. large all-classes PDF with no class entered: tell the user
+        # exactly what to do instead of a silent "0 events".
+        ocr_warning = document_warning
     outcome = _score_and_save_candidates(
         candidates=candidates,
         user=user,
@@ -1374,6 +1393,9 @@ async def test_file_upload(
         "ocr_status": ocr_status,
         "ocr_warning": ocr_warning,
         "warning": ocr_warning,
+        "document_warning": document_warning or None,
+        "class_section": resolved_class or None,
+        "selected_pages": selected_pages,
         "vision_used": bool(extractor.last_vision_used),
         "security_status": sec_report.action_taken,
         "filesize": len(content_bytes),
