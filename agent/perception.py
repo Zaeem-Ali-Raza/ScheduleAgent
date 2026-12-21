@@ -32,6 +32,20 @@ GOOGLE_NOT_CONNECTED_MESSAGE = (
     "apna Google account connect karein."
 )
 
+# Scanned-PDF -> Gemini Vision fallback caps. Production (Vercel) has no
+# Tesseract binary, so scanned pages are rendered to PNG images and sent
+# to Gemini Vision instead. Caps keep request size/latency bounded.
+VISION_MAX_PAGES = 5
+VISION_MAX_IMAGE_BYTES = 2 * 1024 * 1024       # per rendered page
+VISION_MAX_TOTAL_BYTES = 8 * 1024 * 1024       # all rendered pages
+VISION_RENDER_DPI = 150
+VISION_FALLBACK_DPI = 100                      # retry dpi if a page is huge
+
+
+def gemini_vision_configured() -> bool:
+    """True if a Gemini API key is present (value is never logged)."""
+    return bool((os.getenv("GEMINI_API_KEY") or "").strip())
+
 
 class GoogleNotConnectedError(Exception):
     """Raised when a real (non-demo) user has no usable Google credentials.
@@ -84,8 +98,12 @@ class PerceivedAttachment:
     content_type: str
     file_size: int
     extracted_text: str = ""
-    # "ok" | "failed" | "unavailable" | "empty" | "" (extraction not run)
+    # "ok" | "failed" | "unavailable" | "empty" | "vision" | "" (not run)
     ocr_status: str = ""
+    # Rendered page images for the Gemini Vision fallback, used when a
+    # scanned PDF could not be OCR'd locally (no Tesseract in production).
+    # Each entry is (mime_type, image_bytes). Never persisted or logged.
+    vision_images: List[Tuple[str, bytes]] = field(default_factory=list)
 
 
 @dataclass
@@ -120,25 +138,65 @@ def clean_html_to_text(raw_html: str) -> str:
     return '\n'.join(lines)
 
 
-def extract_text_from_file_with_status(
+def render_pdf_pages_to_vision_images(doc) -> List[Tuple[str, bytes]]:
+    """Render scanned-PDF pages to PNG bytes for the Gemini Vision fallback.
+
+    Bounded by VISION_MAX_PAGES / per-image / total byte caps so a huge
+    document cannot blow up the Gemini request. Only the uploaded
+    document's own pages are rendered; nothing is written to disk or
+    logged.
+    """
+    images: List[Tuple[str, bytes]] = []
+    total = 0
+    try:
+        page_count = min(len(doc), VISION_MAX_PAGES)
+    except Exception:
+        return images
+    for page_num in range(page_count):
+        png = b""
+        for dpi in (VISION_RENDER_DPI, VISION_FALLBACK_DPI):
+            try:
+                pix = doc[page_num].get_pixmap(dpi=dpi)
+                png = pix.tobytes("png")
+            except Exception:
+                png = b""
+                break
+            if len(png) <= VISION_MAX_IMAGE_BYTES:
+                break
+        if not png or len(png) > VISION_MAX_IMAGE_BYTES:
+            continue
+        if total + len(png) > VISION_MAX_TOTAL_BYTES:
+            break
+        images.append(("image/png", png))
+        total += len(png)
+    return images
+
+
+def extract_text_and_vision_images(
     file_path: str, content_type: str = ""
-) -> Tuple[str, str]:
+) -> Tuple[str, str, List[Tuple[str, bytes]]]:
     """
     Extracts text from a document and reports how extraction went (B-09).
 
-    Returns ``(text, status)`` where status is one of:
+    Returns ``(text, status, vision_images)`` where status is one of:
     - "ok":          text was extracted
     - "empty":       file missing/unsupported, or extraction ran but found no text
     - "unavailable": OCR was needed but the Tesseract binary is not installed
     - "failed":      extraction raised an error (corrupt file, OCR failure, ...)
 
+    ``vision_images`` holds rendered page images for scanned PDFs that
+    could not be OCR'd locally, so the extractor can send them to Gemini
+    Vision instead (production has no Tesseract). It is empty whenever
+    local text extraction succeeded.
+
     - Text PDFs: PyMuPDF page.get_text()
-    - Scanned PDFs: renders page pixmap and runs Tesseract OCR
-    - Images (PNG, JPG, JPEG): Tesseract OCR
+    - Scanned PDFs: Tesseract OCR, else rendered pages for Gemini Vision
+    - Images (PNG, JPG, JPEG): Tesseract OCR (extractor sends the file
+      itself to Gemini Vision when OCR text is sparse)
     """
     path = Path(file_path)
     if not path.exists():
-        return "", "empty"
+        return "", "empty", []
 
     suffix = path.suffix.lower()
     ctype = (content_type or "").lower()
@@ -155,12 +213,19 @@ def extract_text_from_file_with_status(
 
             # Check if text is sufficient or if it's a scanned PDF
             if len(full_text.strip()) > 40:
-                return full_text.strip(), "ok"
+                return full_text.strip(), "ok", []
 
-            # Scanned PDF: OCR is required to read it.
+            # Scanned PDF: OCR (or Gemini Vision) is required to read it.
             if not tesseract_available():
-                print(f"[PERCEPTION OCR] Tesseract unavailable; cannot OCR scanned PDF {path.name}.")
-                return full_text.strip(), "unavailable"
+                images = render_pdf_pages_to_vision_images(doc)
+                if images:
+                    print(
+                        f"[PERCEPTION OCR] Tesseract unavailable; rendered "
+                        f"{len(images)} page(s) of {path.name} for Gemini Vision fallback."
+                    )
+                else:
+                    print(f"[PERCEPTION OCR] Tesseract unavailable; cannot OCR scanned PDF {path.name}.")
+                return full_text.strip(), "unavailable", images
 
             print(f"[PERCEPTION OCR] Scanned PDF detected at {path.name}, running Tesseract OCR...")
             ocr_text = []
@@ -175,14 +240,18 @@ def extract_text_from_file_with_status(
                     if temp_img_path.exists():
                         os.remove(temp_img_path)
             text = "\n".join(ocr_text).strip() or full_text.strip()
-            return text, ("ok" if text else "empty")
+            if text:
+                return text, "ok", []
+            # OCR ran but read nothing: let Gemini Vision try the pages.
+            return "", "empty", render_pdf_pages_to_vision_images(doc)
 
         except pytesseract.TesseractNotFoundError:
             print(f"[PERCEPTION OCR] Tesseract binary not found for PDF {path.name}.")
-            return "", "unavailable"
+            images = render_pdf_pages_to_vision_images(doc) if doc is not None else []
+            return "", "unavailable", images
         except Exception as e:
-            print(f"[PERCEPTION ERROR] Failed reading PDF {path.name}: {e}")
-            return "", "failed"
+            print(f"[PERCEPTION ERROR] Failed reading PDF {path.name}: {type(e).__name__}")
+            return "", "failed", []
         finally:
             if doc is not None:
                 try:
@@ -194,31 +263,39 @@ def extract_text_from_file_with_status(
     elif suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp") or "image" in ctype:
         if not tesseract_available():
             print(f"[PERCEPTION OCR] Tesseract unavailable; cannot OCR image {path.name}.")
-            return "", "unavailable"
+            return "", "unavailable", []
         try:
             with Image.open(str(path)) as img:
                 # Convert RGBA/P to RGB for clean OCR
                 if img.mode in ("RGBA", "P"):
                     img = img.convert("RGB")
                 text = pytesseract.image_to_string(img).strip()
-            return text, ("ok" if text else "empty")
+            return text, ("ok" if text else "empty"), []
         except pytesseract.TesseractNotFoundError:
             print(f"[PERCEPTION OCR] Tesseract binary not found for image {path.name}.")
-            return "", "unavailable"
+            return "", "unavailable", []
         except Exception as e:
-            print(f"[PERCEPTION ERROR] OCR failed for image {path.name}: {e}")
-            return "", "failed"
+            print(f"[PERCEPTION ERROR] OCR failed for image {path.name}: {type(e).__name__}")
+            return "", "failed", []
 
     # 3. Plain text files
     elif suffix in (".txt", ".csv"):
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
-            return text, ("ok" if text.strip() else "empty")
+            return text, ("ok" if text.strip() else "empty"), []
         except Exception as e:
-            print(f"[PERCEPTION ERROR] Failed reading text file {path.name}: {e}")
-            return "", "failed"
+            print(f"[PERCEPTION ERROR] Failed reading text file {path.name}: {type(e).__name__}")
+            return "", "failed", []
 
-    return "", "empty"
+    return "", "empty", []
+
+
+def extract_text_from_file_with_status(
+    file_path: str, content_type: str = ""
+) -> Tuple[str, str]:
+    """Backward-compatible wrapper: (text, status) without vision images."""
+    text, status, _images = extract_text_and_vision_images(file_path, content_type)
+    return text, status
 
 
 def extract_text_from_file(file_path: str, content_type: str = "") -> str:
@@ -439,16 +516,27 @@ class PerceptionStage:
 
                         save_path.write_bytes(file_bytes)
 
-                        # Run PyMuPDF / OCR (status surfaces OCR failures, B-09)
-                        extracted_text, ocr_status = extract_text_from_file_with_status(
+                        # Run PyMuPDF / OCR (status surfaces OCR failures, B-09).
+                        # Scanned PDFs also yield rendered page images so the
+                        # extractor can use Gemini Vision where Tesseract is
+                        # unavailable (production).
+                        extracted_text, ocr_status, vision_images = extract_text_and_vision_images(
                             str(save_path), mime_type
                         )
                         if ocr_status in ("unavailable", "failed"):
-                            self.log(
-                                "warning",
-                                f"Attachment '{filename}' se text extract nahi ho saka (ocr_status={ocr_status}).",
-                                {"ocr_status": ocr_status},
-                            )
+                            if vision_images and gemini_vision_configured():
+                                self.log(
+                                    "info",
+                                    f"Attachment '{filename}': local OCR unavailable, "
+                                    f"{len(vision_images)} page image(s) Gemini Vision ko bheje jayenge.",
+                                    {"ocr_status": ocr_status, "vision_pages": len(vision_images)},
+                                )
+                            else:
+                                self.log(
+                                    "warning",
+                                    f"Attachment '{filename}' se text extract nahi ho saka (ocr_status={ocr_status}).",
+                                    {"ocr_status": ocr_status},
+                                )
 
                         perceived_att = PerceivedAttachment(
                             filename=filename,
@@ -456,7 +544,8 @@ class PerceptionStage:
                             content_type=mime_type,
                             file_size=len(file_bytes),
                             extracted_text=extracted_text,
-                            ocr_status=ocr_status
+                            ocr_status=ocr_status,
+                            vision_images=vision_images
                         )
                         attachments_list.append(perceived_att)
                     except Exception as e:
@@ -508,11 +597,12 @@ class PerceptionStage:
                 content_type = att_meta.get("content_type", "")
                 extracted_text = ""
                 ocr_status = "empty"
+                vision_images = []
                 file_size = 0
                 if file_full.exists():
                     file_size = file_full.stat().st_size
-                    # Perform PyMuPDF / OCR extraction
-                    extracted_text, ocr_status = extract_text_from_file_with_status(
+                    # Perform PyMuPDF / OCR extraction (+ vision fallback pages)
+                    extracted_text, ocr_status, vision_images = extract_text_and_vision_images(
                         str(file_full), content_type
                     )
 
@@ -522,7 +612,8 @@ class PerceptionStage:
                     content_type=content_type,
                     file_size=file_size,
                     extracted_text=extracted_text,
-                    ocr_status=ocr_status
+                    ocr_status=ocr_status,
+                    vision_images=vision_images
                 ))
 
             results.append(PerceivedEmail(
