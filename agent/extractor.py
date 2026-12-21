@@ -15,7 +15,7 @@ import dateutil.parser as dp
 
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
 from app.security import sanitize_event_text
-from agent.perception import PerceivedEmail, PerceivedAttachment
+from agent.perception import PerceivedEmail, PerceivedAttachment, detect_class_code, normalize_class_code
 
 # In-memory extraction cache: keyed by user_id + message_id + content hash so
 # (a) a rescheduled/edited email (same id, changed body) is re-extracted, and
@@ -629,6 +629,8 @@ def _cache_key(email: PerceivedEmail, timezone_str: str, user_id: Optional[Any])
     h.update((email.date or "").encode("utf-8", "ignore"))
     h.update(b"\x00")
     h.update((timezone_str or "").encode("utf-8", "ignore"))
+    h.update(b"\x00")
+    h.update(normalize_class_code(getattr(email, "target_class", "")).encode("utf-8", "ignore"))
     user_part = str(user_id) if user_id is not None else "anonymous"
     return f"{user_part}:{email.message_id}:{h.hexdigest()}"
 
@@ -725,22 +727,39 @@ class ScheduleExtractor:
         """Calls Gemini API with strict JSON schema and exponential backoff retry."""
         anchor_str = anchor.strftime("%Y-%m-%d (%A)")
 
-        # Aggregate context
+        target_class = (
+            normalize_class_code(getattr(email, "target_class", ""))
+            or detect_class_code(f"{email.subject} {(email.body_text or '')[:500]}")
+            or next((normalize_class_code(getattr(a, "target_class", ""))
+                     for a in email.attachments if getattr(a, "target_class", "")), "")
+        )
+        # Cap context: a 104-page all-classes PDF is ~100k chars and used
+        # to time Gemini out. Perception already selects the target class
+        # page; this cap is the safety net for any other huge document.
+        def _cap(text, limit):
+            text = text or ""
+            return text if len(text) <= limit else text[:limit] + "\n[...truncated...]"
+
         full_context = f"EMAIL SUBJECT: {email.subject}\n"
         full_context += f"EMAIL SENDER: {email.sender}\n"
-        full_context += f"EMAIL SENT DATE: {email.date} (Anchor Date: {anchor_str})\n"
-        full_context += f"EMAIL BODY:\n{email.body_text}\n"
-
+        full_context += f"EMAIL SENT DATE: {email.date} (Anchor Date: {anchor_str}, time {anchor.strftime('%H:%M')})\n"
+        if target_class:
+            full_context += f"TARGET CLASS/SECTION: {target_class}\n"
+        full_context += f"EMAIL BODY:\n{_cap(email.body_text, 8000)}\n"
+        budget = 20000
         for att in email.attachments:
-            full_context += f"\n--- ATTACHMENT: {att.filename} ({att.content_type}) ---\n"
-            full_context += f"{att.extracted_text}\n"
+            chunk = _cap(att.extracted_text, min(12000, max(0, budget)))
+            budget -= len(chunk)
+            full_context += f"\n--- ATTACHMENT: {att.filename} ({att.content_type}) ---\n{chunk}\n"
 
         prompt = f"""You are an expert AI university schedule extraction agent.
 Your task is to extract all scheduled events, exams, assignment deadlines, class timetables, and notices from the provided email and attachments.
 
 CRITICAL INSTRUCTIONS:
 1. ANCHOR DATE: Today / sent date is {anchor_str}. Resolve relative dates like 'next Monday', 'tomorrow', 'this Friday' relative to this anchor. 'this <weekday>' includes today; 'next/upcoming <weekday>' is the strictly future occurrence.
-2. DATESHEETS & TIMETABLES: If a document contains a table with multiple exams or classes, extract EACH row as an independent event. If one email mentions multiple events, extract each one separately.
+2. DATESHEETS & TIMETABLES: If a document contains a table with multiple exams or classes, extract EACH row/cell as an independent event. If one email mentions multiple events, extract each one separately.
+2b. WEEKLY TIMETABLE (weekday names, no calendar dates): for each class cell, use the NEXT occurrence of that weekday on or after the anchor date; if that weekday is today but the class start time has already passed, use the same weekday next week. Use the column time slot as start/end (a lab spanning two slots uses the full span). Put the room in "location" and the teacher name in "description". Skip empty cells and Break. event_type is "class" (or "exam"/"quiz" if the cell says so).
+2c. TARGET CLASS: if a TARGET CLASS/SECTION is given above, extract ONLY that class's timetable/events and ignore every other class or section in the document.
 3. DATE FORMAT: Ambiguous numeric dates are DD/MM/YYYY (Pakistan locale), e.g. 03/04/2027 means 2027-04-03. Never output an invalid calendar date or time; omit events whose date/time is invalid.
 4. ROMAN URDU: Understand Roman Urdu scheduling phrases: 'aaj' = today, 'kal' = tomorrow, 'parso/parson' = day after tomorrow, '<hour> baje' = o'clock, 'subah' = morning (AM), 'dopahar' = afternoon, 'shaam' = evening (PM), 'raat' = night (PM; 'raat 12 baje' = 00:00), 'imtihan' = exam, 'jama karwana' = submission.
 5. OUTPUT FORMAT: Return ONLY a valid JSON array of objects. Do not wrap in markdown quotes if possible, or use standard json block.
@@ -763,9 +782,10 @@ JSON Schema for each event object:
 TEXT CONTENT TO ANALYZE:
 {full_context}
 
-NOTE: If images are attached to this request, they are photos or scanned
-document pages whose text could not be extracted locally. Read the event
-details directly from those images as well.
+NOTE: If images are attached to this request, they are photos, scanned
+pages, or the selected timetable page rendered as an image. For a
+timetable grid, trust the image layout (which cell sits under which
+weekday/time) over the scrambled extracted text.
 """
 
         parts: List[Dict[str, Any]] = [{"text": prompt}]
