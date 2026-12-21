@@ -14,8 +14,11 @@
             <h2>Welcome back, {{ user.name or 'User' }}! 👋</h2>
             <p class="account-email">📧 {{ user.email }}</p>
             <div class="account-badges">
-                {% if google_connected %}
-                <span class="badge badge-success">✅ Google connected</span>
+                {% if google_mismatch %}
+                <span class="badge badge-high">⚠️ Gmail mismatch: {{ google_email }}</span>
+                {% elif google_connected %}
+                <span class="badge badge-success">✅ Google connected{% if google_email %}: {{ google_email }}{% endif %}</span>
+                {% if not google_email %}<span class="badge badge-medium">Reconnect Google to verify Gmail</span>{% endif %}
                 {% else %}
                 <span class="badge badge-medium">⚠️ Google not connected</span>
                 {% endif %}
@@ -31,6 +34,14 @@
         <a href="/inbox" class="btn btn-hero-outline">📥 Review{% if pending_count %} ({{ pending_count }}){% endif %}</a>
     </div>
 </section>
+
+{% if google_mismatch %}
+<div class="card" style="margin-bottom: 1.25rem; border-left: 4px solid var(--danger, #dc2626);">
+    <strong>⚠️ Wrong Google account connected</strong>
+    <p style="margin-top: 0.35rem;">{{ google_mismatch }}</p>
+    <a href="/auth/login" class="btn btn-sm btn-primary" style="margin-top: 0.5rem;">Sign in with Google using {{ user.email }}</a>
+</div>
+{% endif %}
 
 {% if next_event %}
 <section class="card next-event-card">
