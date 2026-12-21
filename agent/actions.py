@@ -7,6 +7,7 @@ from googleapiclient.discovery import build
 from app.config import decrypt_pii
 from app.models import User, ExtractedEvent, CalendarEvent, UserSettings, AgentLog
 from app.auth import get_google_credentials
+from agent.perception import is_demo_user
 
 
 class CalendarActionService:
@@ -108,23 +109,40 @@ class CalendarActionService:
             }
         }
 
+    def _google_credentials(self):
+        """Usable Google credentials, or None (missing/expired/revoked)."""
+        try:
+            return get_google_credentials(self.user, self.db)
+        except Exception as e:
+            self.log("action", "warning", f"Google credentials unavailable: {e}", {"error": str(e)})
+            return None
+
+    def _existing_calendar_record(self, event: ExtractedEvent) -> Optional[CalendarEvent]:
+        return self.db.query(CalendarEvent).filter(
+            CalendarEvent.user_id == self.user.id,
+            CalendarEvent.extracted_event_id == event.id,
+        ).first()
+
     def sync_event_to_google_calendar(self, event: ExtractedEvent) -> Optional[CalendarEvent]:
         """
         Creates an event in Google Calendar with deduplication and popup reminders.
-        If already synced, delegates to update_google_calendar_event.
-        """
-        existing_cal_event = self.db.query(CalendarEvent).filter(
-            CalendarEvent.user_id == self.user.id,
-            CalendarEvent.extracted_event_id == event.id,
-            CalendarEvent.status == "synced"
-        ).first()
+        If already synced (or simulated for the demo user), delegates to
+        update_google_calendar_event.
 
-        if existing_cal_event:
+        B-02: a real user without credentials gets None -- no fake
+        "synced" record, event status stays approved/pending for retry,
+        and no misleading push. Simulated sync is demo-user only and is
+        labelled status="simulated" with a demo_ google_event_id.
+        """
+        existing_cal_event = self._existing_calendar_record(event)
+        if existing_cal_event and existing_cal_event.status in ("synced", "simulated"):
             return self.update_google_calendar_event(event, existing_cal_event)
 
         cal_body = self._build_calendar_body(event)
-        credentials = get_google_credentials(self.user, self.db)
+        credentials = self._google_credentials()
         google_event_id = ""
+        cal_status = "synced"
+        simulated = False
 
         if credentials:
             try:
@@ -135,27 +153,48 @@ class CalendarActionService:
             except Exception as e:
                 self.log("action", "error", f"Google Calendar API insert failed for '{event.title}': {e}", {"error": str(e)})
                 return None
-        else:
+        elif is_demo_user(self.user):
+            simulated = True
+            cal_status = "simulated"
             google_event_id = f"demo_gcal_{event.id}_{datetime.utcnow().strftime('%M%S')}"
-            self.log("action", "info", f"Simulated Google Calendar sync for '{event.title}' (Demo Google Event ID: {google_event_id})")
+            self.log("action", "info", f"Simulated (demo) Google Calendar sync for '{event.title}' (Demo Google Event ID: {google_event_id})")
+        else:
+            self.log(
+                "action", "error",
+                f"Google Calendar sync nahi ho saka for '{event.title}': Google account "
+                "connected nahi hai. Event approved/pending rahega taake dobara try ho sake.",
+                {"error": "google_not_connected"},
+            )
+            return None
 
-        cal_record = CalendarEvent(
+        # Reuse a stale record (e.g. previously deleted) -- extracted_event_id
+        # is unique, so inserting a second row would violate the constraint.
+        cal_record = existing_cal_event or CalendarEvent(
             user_id=self.user.id,
             extracted_event_id=event.id,
-            google_event_id=google_event_id,
-            google_calendar_id="primary",
-            status="synced"
         )
+        cal_record.google_event_id = google_event_id
+        cal_record.google_calendar_id = "primary"
+        cal_record.status = cal_status
         self.db.add(cal_record)
         event.status = "added"
         self.db.commit()
 
         try:
             from app.push_service import send_push_notification
+            if simulated:
+                push_title = f"📅 Event Added (Simulated): {event.title}"
+                push_body = (
+                    f"Scheduled for {event.date} at {event.start_time or 'All-day'}. "
+                    "Ye simulated demo sync hai -- asal Google Calendar mein event nahi bana."
+                )
+            else:
+                push_title = f"📅 Event Added: {event.title}"
+                push_body = f"Scheduled for {event.date} at {event.start_time or 'All-day'}. Google Calendar & reminders active."
             send_push_notification(
                 user_id=self.user.id,
-                title=f"📅 Event Added: {event.title}",
-                body=f"Scheduled for {event.date} at {event.start_time or 'All-day'}. Google Calendar & reminders active.",
+                title=push_title,
+                body=push_body,
                 url="/calendar-view",
                 db=self.db
             )
@@ -169,19 +208,60 @@ class CalendarActionService:
         event: ExtractedEvent,
         cal_record: Optional[CalendarEvent] = None
     ) -> Optional[CalendarEvent]:
-        """Updates an already-synced Google Calendar event when dates/times change."""
+        """
+        Updates an already-synced Google Calendar event when dates/times change.
+
+        B-02/B-15: on any failure (no credentials for a real user, or the
+        Calendar API rejecting the update) this returns None and does NOT
+        mark the event "added" (unless it already was), so the caller can
+        retry instead of believing a fake success.
+        """
         if not cal_record:
-            cal_record = self.db.query(CalendarEvent).filter(
-                CalendarEvent.user_id == self.user.id,
-                CalendarEvent.extracted_event_id == event.id,
-                CalendarEvent.status == "synced"
-            ).first()
-        if not cal_record:
+            cal_record = self._existing_calendar_record(event)
+        if not cal_record or cal_record.status not in ("synced", "simulated"):
             return None
 
         cal_body = self._build_calendar_body(event)
-        credentials = get_google_credentials(self.user, self.db)
-        if credentials and cal_record.google_event_id and not cal_record.google_event_id.startswith("demo_"):
+        credentials = self._google_credentials()
+        is_simulated_record = (
+            cal_record.status == "simulated"
+            or (cal_record.google_event_id or "").startswith("demo_")
+        )
+
+        if is_simulated_record:
+            if credentials:
+                # Real account connected after a simulated sync: create the
+                # real Google event now and upgrade the record to "synced".
+                try:
+                    service = build("calendar", "v3", credentials=credentials, cache_discovery=False)
+                    created = service.events().insert(calendarId="primary", body=cal_body).execute()
+                    cal_record.google_event_id = created.get("id", "")
+                    cal_record.google_calendar_id = "primary"
+                    cal_record.status = "synced"
+                    self.log("action", "info", f"Upgraded simulated sync to real Google Calendar event: '{event.title}' (ID: {cal_record.google_event_id})")
+                except Exception as e:
+                    self.log("action", "error", f"Google Calendar API insert failed for '{event.title}': {e}", {"error": str(e)})
+                    return None
+            elif is_demo_user(self.user):
+                cal_record.status = "simulated"
+                self.log("action", "info", f"Simulated (demo) Google Calendar update for '{event.title}' (Demo Google Event ID: {cal_record.google_event_id})")
+            else:
+                self.log(
+                    "action", "error",
+                    f"Google Calendar update nahi ho saka for '{event.title}': Google account "
+                    "connected nahi hai (record sirf simulated tha).",
+                    {"error": "google_not_connected"},
+                )
+                return None
+        else:
+            if not credentials:
+                self.log(
+                    "action", "error",
+                    f"Google Calendar update nahi ho saka for '{event.title}': Google account "
+                    "connected nahi hai.",
+                    {"error": "google_not_connected"},
+                )
+                return None
             try:
                 service = build("calendar", "v3", credentials=credentials, cache_discovery=False)
                 service.events().update(
@@ -191,7 +271,8 @@ class CalendarActionService:
                 ).execute()
                 self.log("action", "info", f"Updated Google Calendar event: '{event.title}' (ID: {cal_record.google_event_id})")
             except Exception as e:
-                self.log("action", "warning", f"Google Calendar update failed for '{event.title}': {e}")
+                self.log("action", "error", f"Google Calendar update failed for '{event.title}': {e}", {"error": str(e)})
+                return None
 
         event.status = "added"
         self.db.commit()
