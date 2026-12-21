@@ -658,6 +658,11 @@ class ScheduleExtractor:
     def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
         self.api_key = api_key or GEMINI_API_KEY
         self.model_name = model_name or GEMINI_MODEL
+        # Outcome of the most recent extract_events() call, so callers can
+        # tell "Gemini Vision read the document" apart from "nothing could
+        # read it" (OCR warning must only show on real failure).
+        self.last_gemini_succeeded = False
+        self.last_vision_used = False
 
     def extract_events(
         self,
@@ -667,11 +672,15 @@ class ScheduleExtractor:
     ) -> List[ExtractedEventCandidate]:
         """Main extraction method: checks cache, attempts Gemini LLM, and gracefully falls back to rules/regex."""
         anchor_date = parse_anchor_date(email.date, timezone_str)
+        self.last_gemini_succeeded = False
+        self.last_vision_used = False
 
         cache_key = _cache_key(email, timezone_str, user_id)
         cached = _cache_get(cache_key)
         if cached is not None:
             print(f"[EXTRACTOR] Reusing cached extraction for email {email.message_id}")
+            # A cached result means the document was read successfully before.
+            self.last_gemini_succeeded = True
             return cached
 
         events: List[ExtractedEventCandidate] = []
@@ -745,22 +754,49 @@ JSON Schema for each event object:
 
 TEXT CONTENT TO ANALYZE:
 {full_context}
+
+NOTE: If images are attached to this request, they are photos or scanned
+document pages whose text could not be extracted locally. Read the event
+details directly from those images as well.
 """
 
         parts: List[Dict[str, Any]] = [{"text": prompt}]
         # Attach small image bytes as multimodal inline_data when OCR text is sparse/noisy (e.g. handwritten notes/screenshots)
+        vision_total_bytes = 0
+        vision_max_total = 8 * 1024 * 1024
         for att in email.attachments:
             if att.file_path and (att.content_type.startswith("image/") or Path(att.file_path).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")):
                 p = Path(att.file_path)
                 if p.exists() and p.stat().st_size <= 4 * 1024 * 1024 and len((att.extracted_text or "").strip()) < 400:
                     ext = p.suffix.lower().lstrip(".")
                     mime = att.content_type if att.content_type.startswith("image/") else f"image/{'jpeg' if ext == 'jpg' else ext}"
-                    parts.append({
-                        "inline_data": {
-                            "mime_type": mime,
-                            "data": base64.b64encode(p.read_bytes()).decode("ascii")
-                        }
-                    })
+                    data = p.read_bytes()
+                    if vision_total_bytes + len(data) <= vision_max_total:
+                        vision_total_bytes += len(data)
+                        parts.append({
+                            "inline_data": {
+                                "mime_type": mime,
+                                "data": base64.b64encode(data).decode("ascii")
+                            }
+                        })
+            # Scanned-PDF pages rendered by perception when local OCR was
+            # unavailable/empty (production has no Tesseract). These are
+            # the only way Gemini can read such documents.
+            for mime, data in getattr(att, "vision_images", []) or []:
+                if mime not in ("image/png", "image/jpeg", "image/webp"):
+                    continue
+                if not data or len(data) > 2 * 1024 * 1024:
+                    continue
+                if vision_total_bytes + len(data) > vision_max_total:
+                    break
+                vision_total_bytes += len(data)
+                parts.append({
+                    "inline_data": {
+                        "mime_type": mime,
+                        "data": base64.b64encode(data).decode("ascii")
+                    }
+                })
+        self.last_vision_used = len(parts) > 1
 
         payload = {
             "contents": [
@@ -834,6 +870,9 @@ TEXT CONTENT TO ANALYZE:
             cleaned_json = re.sub(r'^```json\s*', '', response_text.strip())
             cleaned_json = re.sub(r'```$', '', cleaned_json.strip())
             parsed_list = json.loads(cleaned_json)
+            # Gemini answered with parseable JSON: the document (including
+            # any vision images) was read, even if it contains no events.
+            self.last_gemini_succeeded = True
 
             if isinstance(parsed_list, dict):
                 # In case model wrapped array in an object like {"events": [...]}
