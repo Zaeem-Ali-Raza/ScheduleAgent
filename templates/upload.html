@@ -45,16 +45,16 @@
 
   <!-- BOX 2: Upload Document / Timetable Image -->
   <div class="card" id="upload-box-card">
-    <h2 style="margin-bottom: 0.35rem;">📄 Upload PDF / Timetable / Image</h2>
+    <h2 style="margin-bottom: 0.35rem;">📄 Upload PDF / Excel Datesheet / Timetable / Image</h2>
     <p class="text-muted" style="font-size: 0.88rem; margin-bottom: 1rem;">
-      Upload PDFs, screenshots, photos, or handwritten notes. AI Vision + OCR automatically extract dates & times.
+      Upload PDFs, Excel datesheets (.xlsx), screenshots, photos, or handwritten notes. AI Vision + OCR automatically extract dates & times. For a datesheet, enter your class below so only your program row is read.
     </p>
 
     <div class="dropzone" id="dropzone" onclick="document.getElementById('file-input').click()" style="margin-bottom: 0.75rem;">
       <div class="dropzone-icon">📁</div>
       <div style="font-weight: 600;">Click to browse or drag & drop file here</div>
-      <div class="text-muted" style="font-size: 0.82rem; margin-top: 0.35rem;">PDF, PNG, JPG, JPEG, WEBP</div>
-      <input type="file" id="file-input" accept=".pdf,.png,.jpg,.jpeg,.webp" style="display: none;">
+      <div class="text-muted" style="font-size: 0.82rem; margin-top: 0.35rem;">PDF, XLSX, PNG, JPG, JPEG, WEBP</div>
+      <input type="file" id="file-input" accept=".pdf,.xlsx,.png,.jpg,.jpeg,.webp" style="display: none;">
     </div>
 
     <div id="file-chosen-info" style="display: none; margin-bottom: 0.75rem; padding: 0.65rem 0.85rem; background: var(--bg-soft); border-radius: var(--radius-sm); border: 1px solid var(--border); font-size: 0.88rem;"></div>
@@ -65,9 +65,9 @@
     </div>
 
     <div class="form-group" style="margin-bottom: 0.75rem;">
-      <label class="form-label" for="upload-class-section">Your Class / Section (for full timetable PDF)</label>
+      <label class="form-label" for="upload-class-section">Your Class / Section (for full timetable PDF / Excel datesheet)</label>
       <input type="text" id="upload-class-section" class="form-control" placeholder="e.g., BCS-SP25-4B or SP25-BCS-4B">
-      <p class="text-muted" style="font-size: 0.82rem; margin-top: 0.3rem;">If the PDF contains all classes, enter your class so only your page is read. Any order of the parts works (BCS-SP25-4B, SP25-BCS-4B, bcs sp25 4b). It is remembered on this device for next time.</p>
+      <p class="text-muted" style="font-size: 0.82rem; margin-top: 0.3rem;">If the PDF contains all classes, enter your class so only your page is read. For an Excel datesheet, only your program row (e.g. SP25-BCS) is read. Any order of the parts works (BCS-SP25-4B, SP25-BCS-4B, bcs sp25 4b). It is remembered on this device for next time.</p>
     </div>
 
     <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem; font-size: 0.9rem;">
