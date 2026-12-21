@@ -547,7 +547,7 @@ def _detect_event_type(text: str) -> str:
         return "quiz"
     if any(k in lower for k in ["meeting", "presentation", "mulaqat"]):
         return "meeting"
-    if any(k in lower for k in ["lecture", "class", "lab"]):
+    if any(k in lower for k in ["lecture", "class", "lab", "study", "parhai"]):
         return "class"
     return "notice"
 
@@ -1091,7 +1091,7 @@ details directly from those images as well.
             course_m = re.search(r'\b([A-Z]{2,4}\s*\d{3})\b', segment)
             course_code = course_m.group(1) if course_m else (subject_course if position == 0 else None)
 
-            loc_m = re.search(r'\b(Auditorium\s+[A-Z0-9]+|Room\s+\d+|Hall\s+\d+|Lab\s+\d+)\b', segment, re.IGNORECASE)
+            loc_m = re.search(r'\b(Auditorium\s+[A-Z0-9]+|Room\s+\d+|Hall\s+\d+|Lab\s+\d+|Seminar\s+Hall|Library|Auditorium|Classroom|Campus|Lab)\b', segment, re.IGNORECASE)
             location = loc_m.group(0) if loc_m else None
 
             if position == 0 and clean_subject:
