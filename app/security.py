@@ -35,6 +35,8 @@ from app.config import (
     decrypt_pii,
     encrypt_token,
     decrypt_token,
+    encrypt_access_token,
+    decrypt_access_token,
 )
 from app.models import (
     ExtractedEvent,
@@ -629,6 +631,13 @@ def rotate_user_encryption_key(db: Session, user: User, request: Optional[Reques
             user.token.encrypted_refresh_token = encrypt_token(plain, epoch=new_epoch)
             reencrypted_items += 1
 
+    # 1b. Re-encrypt OAuth access token (also upgrades legacy plaintext rows)
+    if user.token and user.token.access_token:
+        plain_access = decrypt_access_token(user.token.access_token, epoch=old_epoch)
+        if plain_access:
+            user.token.access_token = encrypt_access_token(plain_access, epoch=new_epoch)
+            reencrypted_items += 1
+
     # 2. Re-encrypt TOTP secret
     if settings.totp_secret_enc:
         plain_totp = decrypt_token(settings.totp_secret_enc, epoch=old_epoch)
@@ -805,6 +814,20 @@ def get_or_create_csrf_token(request: Request) -> str:
     return token
 
 
+def rotate_session_for_login(request: Request) -> str:
+    """Rotate the session at login (fixation defence).
+
+    Drops every pre-login value (old sid, CSRF token, OAuth/TOTP leftovers)
+    and issues a fresh CSRF token. register_user_session() then adds a new
+    server-side sid. Call this immediately before setting user_id on login.
+    Returns the new CSRF token.
+    """
+    request.session.clear()
+    token = secrets.token_urlsafe(32)
+    request.session["csrf_token"] = token
+    return token
+
+
 def verify_csrf_token(request: Request, submitted_token: Optional[str] = None) -> None:
     """Validates CSRF token when a browser session cookie is present."""
     # Only enforce CSRF when browser session cookie is active
@@ -863,7 +886,9 @@ def register_user_session(db: Session, user: User, request: Request) -> str:
     db.commit()
 
     request.session["sid"] = session_id
-    request.session["csrf_token"] = request.session.get("csrf_token") or secrets.token_urlsafe(32)
+    # Always regenerate the CSRF token with the new session id - a token
+    # issued to the anonymous/pre-login session must not survive login.
+    request.session["csrf_token"] = secrets.token_urlsafe(32)
     return session_id
 
 
