@@ -11,15 +11,22 @@ import httpx
 
 from app.config import (
     OAUTH_REDIRECT_URI, GOOGLE_SCOPES,
-    encrypt_token, decrypt_token, load_google_client_config
+    encrypt_token, decrypt_token, load_google_client_config,
+    encrypt_access_token, decrypt_access_token, is_local_dev, IS_PRODUCTION,
 )
 from app.database import get_db
 from app.models import User, OAuthToken, UserSettings
 from app.security import validate_active_session, record_security_event
 
-# Allow insecure localhost transport and relaxed scope order in dev/testing mode
-os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
-os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+# Insecure (plain-http) OAuth transport + relaxed scope checks are a
+# localhost-dev convenience only. On any hosted/https deployment they must
+# stay OFF so oauthlib enforces TLS redirect/token exchange.
+if is_local_dev() and not IS_PRODUCTION:
+    os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
+    os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+else:
+    os.environ.pop("OAUTHLIB_INSECURE_TRANSPORT", None)
+    os.environ.pop("OAUTHLIB_RELAX_TOKEN_SCOPE", None)
 
 
 def get_oauth_flow(state: Optional[str] = None, code_verifier: Optional[str] = None) -> Flow:
@@ -83,7 +90,9 @@ def get_google_credentials(user: User, db: Session) -> Optional[Credentials]:
     token_uri = cfg.get("token_uri", "https://oauth2.googleapis.com/token")
 
     credentials = Credentials(
-        token=token_record.access_token,
+        # Stored encrypted (enc:v<epoch>:...); legacy plaintext still reads.
+        token=decrypt_access_token(token_record.access_token, epoch=epoch) or None,
+        expiry=token_record.token_expiry,
         refresh_token=decrypted_refresh_token,
         token_uri=token_uri,
         client_id=client_id,
@@ -95,7 +104,7 @@ def get_google_credentials(user: User, db: Session) -> Optional[Credentials]:
     if not credentials.valid or credentials.expired:
         try:
             credentials.refresh(GoogleAuthRequest())
-            token_record.access_token = credentials.token
+            token_record.access_token = encrypt_access_token(credentials.token, epoch=epoch)
             token_record.token_expiry = credentials.expiry
             db.commit()
             record_security_event(db, user.id, "oauth_token_refreshed", "info", {"email": user.email})
