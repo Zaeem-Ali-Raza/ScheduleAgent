@@ -11,6 +11,8 @@ Provides:
 
 import base64
 import hashlib
+import io
+import zipfile
 import hmac
 import json
 import os
@@ -55,8 +57,15 @@ from app.models import (
 GENESIS_HASH = "0" * 64
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
-# Allowed upload extensions -> expected magic header check
-ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+# Allowed upload extensions -> expected magic header check.
+# .xlsx (exam datesheets) is allowed; macro-enabled .xlsm and legacy
+# .xls are NOT -- macros are executable code and never needed here.
+ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".xlsx"}
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+# Zip-bomb guards for .xlsx (a zip container): a real datesheet has a
+# few dozen small XML parts; anything far beyond that is hostile.
+XLSX_MAX_ENTRIES = 500
+XLSX_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 DANGEROUS_EXTENSIONS = {
     ".exe", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
     ".js", ".jse", ".hta", ".msi", ".dll", ".jar", ".com", ".pif",
@@ -437,7 +446,7 @@ def validate_uploaded_file(filename: str, content_bytes: bytes, content_type: st
     if ext not in ALLOWED_EXTENSIONS:
         return FileValidationResult(
             False, safe_name, "unsupported", "unsupported_type",
-            f"Unsupported extension '{ext}'. Allowed: PDF, PNG, JPG, WEBP."
+            f"Unsupported extension '{ext}'. Allowed: PDF, PNG, JPG, WEBP, XLSX."
         )
 
     if not content_bytes or len(content_bytes) == 0:
@@ -490,6 +499,62 @@ def validate_uploaded_file(filename: str, content_bytes: bytes, content_type: st
                 "Magic-byte mismatch: file is not a genuine WEBP image."
             )
         detected = "image/webp"
+
+    elif ext == ".xlsx":
+        # An .xlsx is a ZIP of XML parts. Verify the container really is
+        # a macro-free spreadsheet before any parser touches it.
+        if not header.startswith(b"PK\x03\x04"):
+            return FileValidationResult(
+                False, safe_name, "spoofed", "magic_mismatch",
+                "Magic-byte mismatch: file extension is .xlsx but it is not a valid Excel workbook."
+            )
+        try:
+            with zipfile.ZipFile(io.BytesIO(content_bytes)) as zf:
+                infos = zf.infolist()
+                if len(infos) > XLSX_MAX_ENTRIES:
+                    return FileValidationResult(
+                        False, safe_name, "oversized", "zip_bomb",
+                        "Blocked Excel file with too many internal parts (possible zip bomb)."
+                    )
+                if sum(i.file_size for i in infos) > XLSX_MAX_UNCOMPRESSED_BYTES:
+                    return FileValidationResult(
+                        False, safe_name, "oversized", "zip_bomb",
+                        "Blocked Excel file that expands too large when uncompressed (possible zip bomb)."
+                    )
+                names = {i.filename.replace("\\", "/").lower() for i in infos}
+                if any(n.startswith("/") or ".." in n.split("/") for n in names):
+                    return FileValidationResult(
+                        False, safe_name, "spoofed", "zip_traversal",
+                        "Blocked Excel file with unsafe internal paths."
+                    )
+                if "[content_types].xml" not in names or "xl/workbook.xml" not in names:
+                    return FileValidationResult(
+                        False, safe_name, "spoofed", "magic_mismatch",
+                        "File is a zip archive but not a genuine .xlsx workbook."
+                    )
+                # Macros / active content: .xlsm payloads renamed to .xlsx.
+                if any(
+                    "vbaproject" in n or n.startswith("xl/macrosheets")
+                    or n.startswith("xl/activex") or n.endswith(".bin") and "printer" not in n
+                    for n in names
+                ):
+                    return FileValidationResult(
+                        False, safe_name, XLSX_MIME, "macro_workbook",
+                        "Blocked Excel file containing macros/active content. "
+                        "Please upload a plain .xlsx datesheet (no macros)."
+                    )
+                content_types = zf.read("[Content_Types].xml")[:65536].lower()
+                if b"macroenabled" in content_types or b"vbaproject" in content_types:
+                    return FileValidationResult(
+                        False, safe_name, XLSX_MIME, "macro_workbook",
+                        "Blocked macro-enabled Excel workbook. Please upload a plain .xlsx datesheet."
+                    )
+        except zipfile.BadZipFile:
+            return FileValidationResult(
+                False, safe_name, "spoofed", "magic_mismatch",
+                "Magic-byte mismatch: file is not a readable .xlsx workbook."
+            )
+        detected = XLSX_MIME
 
     return FileValidationResult(True, safe_name, detected, None, "File verified clean via magic-byte and active-content scan.")
 
