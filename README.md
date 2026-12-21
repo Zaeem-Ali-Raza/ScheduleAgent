@@ -144,6 +144,31 @@ Required environment variables (see `.env.example`):
 | `GOOGLE_CREDENTIALS_JSON` | OAuth client JSON (one line) |
 | `GEMINI_API_KEY` | Optional; fallback extractor works without it |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY_PEM` / `VAPID_CLAIMS_EMAIL` | For Web Push |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | SMTP server for verification & password-reset email (587 + `SMTP_USE_TLS=true`, or 465 + `SMTP_USE_SSL=true`). Empty `SMTP_HOST` = mail skipped, app still works |
+| `REQUIRE_EMAIL_VERIFICATION` | `false` by default so existing users are never locked out. Set `true` only after SMTP is configured and tested |
+| `SESSION_ABSOLUTE_MAX_DAYS` | Absolute login lifetime in days (default `7`); activity cannot extend a session past it. `0` disables (not recommended) |
+
+### Accounts: verification, linking, password reset
+
+- **Email verification**: password sign-ups get a single-use, expiring
+  (default 24 h) verification link by email; only the token's SHA-256 hash
+  is stored. With `REQUIRE_EMAIL_VERIFICATION=false` (default) users go
+  straight to the dashboard as before; with `true`, password login is
+  blocked until the link is opened. "Resend verification email" is on the
+  sign-in page (rate-limited, enumeration-safe). Existing accounts are
+  grandfathered as verified by the database migration.
+- **Google account-linking**: signing in with Google whose *verified* email
+  matches an existing email/password account links Google to that account
+  (no duplicate; password login keeps working; audit-logged as
+  `oauth_account_linked`). An *unverified* Google email never links and
+  never signs in (pre-hijack defence).
+- **Password reset**: "Forgot password?" on the sign-in page emails a
+  single-use reset link (default 60 min, hash-only storage,
+  enumeration-safe response). Completing a reset revokes all of the user's
+  sessions.
+- **Sessions**: besides the per-user idle timeout, every login has an
+  absolute expiry (`SESSION_ABSOLUTE_MAX_DAYS`, default 7 days) that
+  activity cannot extend.
 
 - **Docker**: `docker build -t scheduleagent .` then
   `docker run -p 8000:8000 --env-file .env scheduleagent`
