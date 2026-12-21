@@ -6,7 +6,8 @@ from fastapi.templating import Jinja2Templates
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 from starlette.middleware.sessions import SessionMiddleware
 
-from app.config import SECRET_KEY, DEMO_MODE, BASE_DIR
+from app import config
+from app.config import SECRET_KEY, BASE_DIR, COOKIE_SECURE, database_kind
 from app.database import engine, Base, ensure_sqlite_migrations
 from app.security import rate_limiter, extract_client_ip, get_or_create_csrf_token
 from app.auth_router import router as auth_router
@@ -18,10 +19,29 @@ from app.scheduler import start_scheduler, shutdown_scheduler
 Base.metadata.create_all(bind=engine)
 ensure_sqlite_migrations()
 
+def _tesseract_available() -> bool:
+    """OCR availability for /health + startup warning (never raises)."""
+    try:
+        from agent.perception import tesseract_available
+        return bool(tesseract_available())
+    except Exception:
+        import shutil
+        from app.config import TESSERACT_PATH
+        return bool(shutil.which("tesseract") or (TESSERACT_PATH and Path(TESSERACT_PATH).exists()))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     import os
     print("[SERVER STARTUP] ScheduleAgent initializing...")
+    if not _tesseract_available():
+        print(
+            "[OCR WARNING] Tesseract binary not found - photo/screenshot and "
+            "scanned-PDF OCR will be unavailable. Install tesseract-ocr or "
+            "set TESSERACT_PATH (see .env.example)."
+        )
+    if config.SECRET_KEY_IS_FALLBACK:
+        print("[CONFIG WARNING] Running with the development SECRET_KEY fallback (local/demo only).")
     if os.getenv("VERCEL") != "1":
         try:
             start_scheduler(default_interval_minutes=10)
@@ -99,7 +119,7 @@ app.add_middleware(
     session_cookie="assistant_session",
     max_age=86400 * 7,  # 7 days
     same_site="lax",
-    https_only=False     # Allow localhost development
+    https_only=COOKIE_SECURE  # COOKIE_SECURE env; defaults on for production/https, off for localhost
 )
 
 # Mount static files and templates
@@ -131,7 +151,7 @@ async def landing(request: Request):
         context={
             "error": error,
             "info": info,
-            "demo_mode": DEMO_MODE,
+            "demo_mode": config.DEMO_MODE,
             "csrf_token": get_or_create_csrf_token(request),
         }
     )
@@ -154,4 +174,12 @@ def favicon():
 # Health check
 @app.get("/health")
 def health():
-    return {"status": "ok", "demo_mode": DEMO_MODE}
+    db_kind = database_kind()
+    return {
+        "status": "ok",
+        "demo_mode": config.DEMO_MODE,
+        "tesseract_available": _tesseract_available(),
+        # Configured database type only - never the URL/credentials.
+        "database": db_kind,
+        "database_type": db_kind,
+    }
