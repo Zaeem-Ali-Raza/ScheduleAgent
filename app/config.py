@@ -8,14 +8,71 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+def _is_localhost_url(url: str) -> bool:
+    from urllib.parse import urlparse
+    host = (urlparse(url or "").hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
 # App core config
-SECRET_KEY = os.getenv("SECRET_KEY", "fallback_insecure_development_secret_key_change_me")
+_FALLBACK_SECRET_KEY = "fallback_insecure_development_secret_key_change_me"
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip() or _FALLBACK_SECRET_KEY
+SECRET_KEY_IS_FALLBACK = SECRET_KEY == _FALLBACK_SECRET_KEY
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("true", "1", "yes")
+DEMO_MODE = _env_truthy("DEMO_MODE", default=False)
+
+# Production signals: a hosted platform env or a public https base URL.
+# Localhost / DEMO_MODE runs keep working with the dev fallback (with a loud
+# warning), but a real deployment must provide its own SECRET_KEY because
+# session signing and token encryption are both derived from it.
+IS_VERCEL = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
+IS_RENDER = bool(
+    os.getenv("RENDER")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or os.getenv("RENDER_SERVICE_ID")
+)
+_PUBLIC_BASE_URL_ENV = (os.getenv("PUBLIC_BASE_URL") or "").strip()
+IS_PRODUCTION = bool(
+    IS_VERCEL
+    or IS_RENDER
+    or os.getenv("RAILWAY_PUBLIC_DOMAIN")
+    or (_PUBLIC_BASE_URL_ENV.startswith("https://") and not _is_localhost_url(_PUBLIC_BASE_URL_ENV))
+)
+
+if SECRET_KEY_IS_FALLBACK:
+    if IS_PRODUCTION and not DEMO_MODE:
+        raise RuntimeError(
+            "SECRET_KEY environment variable is required in production "
+            "(VERCEL/RENDER/https PUBLIC_BASE_URL detected) and must not use "
+            "the built-in development fallback. Set a long random SECRET_KEY "
+            "in your hosting provider's environment settings and redeploy."
+        )
+    print(
+        "[CONFIG WARNING] SECRET_KEY is not set; using the insecure "
+        "development fallback. This is only acceptable for local/demo use - "
+        "set SECRET_KEY in .env (see .env.example) before deploying."
+    )
+
+# Session cookie Secure flag: explicit COOKIE_SECURE wins; otherwise secure
+# on production/https deployments and off for plain-http localhost dev.
+_cookie_secure_env = os.getenv("COOKIE_SECURE")
+if _cookie_secure_env is not None and _cookie_secure_env.strip() != "":
+    COOKIE_SECURE = _env_truthy("COOKIE_SECURE")
+else:
+    COOKIE_SECURE = bool(
+        IS_PRODUCTION
+        or (_PUBLIC_BASE_URL_ENV.startswith("https://") and not _is_localhost_url(_PUBLIC_BASE_URL_ENV))
+    )
 
 # Database & file storage
-IS_VERCEL = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
 _RAW_DB_URL = (
     os.getenv("DATABASE_URL")
     or os.getenv("POSTGRES_URL")
@@ -45,7 +102,23 @@ _DEFAULT_BASE_URL = (
     or (f"https://{_VERCEL_HOST}" if _VERCEL_HOST else "")
     or "http://localhost:8000"
 ).rstrip("/")
+PUBLIC_BASE_URL = _DEFAULT_BASE_URL
 OAUTH_REDIRECT_URI = os.getenv("OAUTH_REDIRECT_URI", f"{_DEFAULT_BASE_URL}/auth/callback")
+
+
+def is_local_dev() -> bool:
+    """True when the public/OAuth URLs point at localhost (dev only)."""
+    return _is_localhost_url(PUBLIC_BASE_URL) or _is_localhost_url(OAUTH_REDIRECT_URI)
+
+
+def database_kind() -> str:
+    """Configured database type for health reporting - never the URL itself."""
+    url = (DATABASE_URL or "").lower()
+    if url.startswith("sqlite"):
+        return "sqlite"
+    if url.startswith("postgres"):
+        return "postgres"
+    return "other"
 # Minimal scopes: readonly for Gmail, events for Calendar
 GOOGLE_SCOPES = [
     "openid",
@@ -57,8 +130,7 @@ GOOGLE_SCOPES = [
 
 # Tesseract OCR executable path (Windows default or Linux PATH)
 import shutil
-TESSERACT_PATH = os.getenv(
-    "TESSERACT_PATH",
+TESSERACT_PATH = (os.getenv("TESSERACT_PATH") or "").strip() or (
     r"C:\Program Files\Tesseract-OCR\tesseract.exe" if os.name == "nt" else (shutil.which("tesseract") or "/usr/bin/tesseract")
 )
 
@@ -133,3 +205,24 @@ def decrypt_pii(stored_text: str, epoch: int = 1) -> str:
         return decrypted if decrypted != "" else stored_text
     except Exception:
         return stored_text
+
+
+def encrypt_access_token(plain_token: str, epoch: int = 1) -> str:
+    """Encrypt a Google access token for storage in OAuthToken.access_token.
+
+    The column name is unchanged; the stored value carries the same
+    enc:v<epoch>: envelope used for PII so legacy plaintext rows can be
+    told apart from encrypted ones on read.
+    """
+    if not plain_token:
+        return plain_token or ""
+    return encrypt_pii(plain_token, epoch=epoch)
+
+
+def decrypt_access_token(stored_token: str, epoch: int = 1) -> str:
+    """Decrypt a stored access token; legacy plaintext passes through."""
+    if not stored_token:
+        return ""
+    if stored_token.startswith("enc:v"):
+        return decrypt_pii(stored_token, epoch=epoch)
+    return stored_token
