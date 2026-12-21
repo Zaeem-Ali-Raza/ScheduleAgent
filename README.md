@@ -146,6 +146,7 @@ Required environment variables (see `.env.example`):
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY_PEM` / `VAPID_CLAIMS_EMAIL` | For Web Push |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | SMTP server for verification & password-reset email (587 + `SMTP_USE_TLS=true`, or 465 + `SMTP_USE_SSL=true`). Empty `SMTP_HOST` = mail skipped, app still works |
 | `REQUIRE_EMAIL_VERIFICATION` | `false` by default so existing users are never locked out. Set `true` only after SMTP is configured and tested |
+| `LOGIN_MAX_FAILED_ATTEMPTS` / `LOGIN_LOCKOUT_MINUTES` | Per-account login lockout: after 5 consecutive wrong passwords (default) password login for that email pauses 15 minutes, doubling per further failure up to 120. Tracked by email hash for unknown addresses too, so it cannot enumerate accounts |
 | `SESSION_ABSOLUTE_MAX_DAYS` | Absolute login lifetime in days (default `7`); activity cannot extend a session past it. `0` disables (not recommended) |
 
 ### Accounts: verification, linking, password reset
