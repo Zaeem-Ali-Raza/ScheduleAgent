@@ -294,6 +294,10 @@ function renderUploadResults(data) {
   if (data.security_status) {
     summaryEl.appendChild(createBadge(`🛡️ Security: ${data.security_status}`, 'badge-info'));
   }
+  if (data.ocr_warning) {
+    summaryEl.appendChild(createBadge(`⚠️ ${data.ocr_warning}`, 'badge-high'));
+    showToast(data.ocr_warning, 'error');
+  }
   if (data.saved_count > 0) {
     summaryEl.appendChild(createBadge(`💾 Saved: ${data.saved_count}`, 'badge-medium'));
   }
