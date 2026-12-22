@@ -28,8 +28,37 @@ from app.security import (
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-# Fallback store keyed by OAuth state in case cookies differ between 127.0.0.1 and localhost
+# Fallback store keyed by OAuth state in case cookies differ between 127.0.0.1 and localhost.
+# NOTE: this dict is per-process only. On serverless (Vercel) the callback
+# usually lands on a DIFFERENT instance than /auth/login, so the verifier
+# must primarily travel in the (signed) session cookie, Fernet-encrypted so
+# it is not readable there. The dict remains a same-instance fallback.
 _PENDING_CODE_VERIFIERS: dict[str, str] = {}
+
+
+def _stash_code_verifier(request: Request, state: str, verifier: str) -> None:
+    import json
+    request.session["oauth_code_verifier_enc"] = encrypt_token(
+        json.dumps({"s": state, "v": verifier})
+    )
+    if len(_PENDING_CODE_VERIFIERS) >= 100:
+        _PENDING_CODE_VERIFIERS.clear()
+    _PENDING_CODE_VERIFIERS[state] = verifier
+
+
+def _pop_code_verifier(request: Request, state: Optional[str]) -> Optional[str]:
+    import json
+    enc = request.session.pop("oauth_code_verifier_enc", None)
+    request.session.pop("oauth_code_verifier", None)  # legacy cookie cleanup
+    if enc:
+        try:
+            data = json.loads(decrypt_token(enc) or "{}")
+        except Exception:
+            data = {}
+        if data.get("v") and data.get("s") == state:
+            _PENDING_CODE_VERIFIERS.pop(state, None)
+            return data["v"]
+    return _PENDING_CODE_VERIFIERS.pop(state, None) if state else None
 
 
 def _google_email_is_verified(user_info: dict) -> bool:
@@ -130,12 +159,10 @@ def login(request: Request):
         authorization_url, state = flow.authorization_url(**auth_kwargs)
         request.session["oauth_state"] = state
         if flow.code_verifier:
-            # PKCE verifier is a secret: keep it server-side only (keyed by
-            # the opaque state), never in the readable session cookie.
-            # NOTE: in-memory store assumes a single app instance.
-            if len(_PENDING_CODE_VERIFIERS) >= 100:
-                _PENDING_CODE_VERIFIERS.clear()
-            _PENDING_CODE_VERIFIERS[state] = flow.code_verifier
+            # PKCE verifier is a secret: store it Fernet-encrypted inside
+            # the signed session cookie (survives serverless instance
+            # changes; not readable in the cookie), bound to this state.
+            _stash_code_verifier(request, state, flow.code_verifier)
         return RedirectResponse(authorization_url)
     except Exception as e:
         return RedirectResponse(f"/?error={quote(str(e))}")
@@ -158,15 +185,22 @@ def callback(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse("/?error=Missing%20authorization%20code")
 
     session_state = request.session.pop("oauth_state", None)
-    # Verifier lives only in the server-side store (see /auth/login).
-    request.session.pop("oauth_code_verifier", None)  # legacy cookie cleanup
-    fallback_verifier = _PENDING_CODE_VERIFIERS.pop(state, None) if state else None
-    code_verifier = fallback_verifier
+    # Verifier: encrypted in the session cookie (serverless-safe), with the
+    # in-memory dict as a same-instance fallback (see /auth/login).
+    code_verifier = _pop_code_verifier(request, state)
 
     # Enforce OAuth state CSRF validation against session or pending server state store
-    if not state or (session_state and state != session_state) or (not session_state and not fallback_verifier):
+    if not state or (session_state and state != session_state) or (not session_state and not code_verifier):
         record_security_event(db, None, "oauth_state_mismatch", "high", {"state": str(state)[:32]}, request=request)
         return RedirectResponse("/?error=OAuth%20security%20state%20mismatch.%20Please%20try%20signing%20in%20again.")
+
+    if not code_verifier:
+        # PKCE challenge was sent to Google, so token exchange cannot
+        # succeed without the verifier. Fail with a clear retry message
+        # instead of Google's raw "(invalid_grant) Missing code verifier".
+        record_security_event(db, None, "oauth_missing_code_verifier", "warning", {"state": str(state)[:32]}, request=request)
+        msg = "Your Google sign-in session expired. Please click 'Sign in with Google' and try again."
+        return RedirectResponse(f"/?error={quote(msg)}")
 
     try:
         flow = get_oauth_flow(state=state, code_verifier=code_verifier)
@@ -241,6 +275,9 @@ def callback(request: Request, db: Session = Depends(get_db)):
 
     except Exception as e:
         print(f"[OAUTH CALLBACK ERROR] {e}")
+        if "invalid_grant" in str(e) or "code verifier" in str(e).lower():
+            msg = "Your Google sign-in session expired. Please click 'Sign in with Google' and try again."
+            return RedirectResponse(f"/?error={quote(msg)}")
         return RedirectResponse(f"/?error={quote(str(e))}")
 
 
