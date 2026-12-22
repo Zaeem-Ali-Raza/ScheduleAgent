@@ -15,7 +15,10 @@ from app.models import (
     User, UserSettings, ExtractedEvent, ScheduleConflict,
     AgentLog, ProcessedEmail, SecurityIncident, SecurityAuditLog, UserSession
 )
-from app.security import get_or_create_csrf_token, verify_audit_chain
+from app.security import (
+    get_or_create_csrf_token, verify_audit_chain,
+    security_dashboard_stats, login_activity,
+)
 
 
 def format_time_12h(value: str) -> str:
@@ -313,6 +316,7 @@ def security_page(request: Request, db: Session = Depends(get_db)):
         UserSession.is_active == True
     ).order_by(UserSession.last_seen_at.desc()).all()
 
+    dashboard = security_dashboard_stats(db, user.id)
     return _render(request, "security.html", {
         "active_page": "security",
         "user": user,
@@ -322,7 +326,21 @@ def security_page(request: Request, db: Session = Depends(get_db)):
         "audit_logs": audit_logs,
         "sessions": sessions,
         "current_sid": request.session.get("sid"),
-        "blocked_count": sum(1 for i in incidents if i.action_taken == "blocked"),
+        "blocked_count": dashboard["total_blocked"],
+        "dashboard": dashboard,
+        "login_activity": login_activity(db, user.id),
+    })
+
+
+@router.get("/security-checker", response_class=HTMLResponse)
+@router.get("/phishing-checker", response_class=HTMLResponse)
+def threat_checker_page(request: Request, db: Session = Depends(get_db)):
+    user = get_current_user_optional(request, db)
+    if not user:
+        return RedirectResponse("/?error=Please%20sign%20in%20first")
+    return _render(request, "checker.html", {
+        "active_page": "checker",
+        "user": user,
     })
 
 

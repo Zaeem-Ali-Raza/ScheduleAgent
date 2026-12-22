@@ -34,6 +34,12 @@ from app.security import (
     import_encrypted_backup,
     revoke_all_user_sessions,
     sanitize_event_text,
+    security_dashboard_stats,
+    login_activity,
+    build_security_report_csv,
+    check_text_security,
+    check_file_security,
+    MAX_UPLOAD_BYTES,
 )
 from agent.agent import run_agent_cycle, recompute_user_conflicts
 from agent.perception import extract_text_from_file, PerceivedEmail, PerceivedAttachment
@@ -218,6 +224,10 @@ class GuardTestRequest(BaseModel):
     subject: str
     sender: str = "unknown@external-domain.xyz"
     body_text: str
+
+
+class ThreatCheckTextRequest(BaseModel):
+    text: str
 
 
 class TextExtractRequest(BaseModel):
@@ -1477,7 +1487,8 @@ def get_security_overview(request: Request, user: User = Depends(get_current_use
     ).order_by(UserSession.last_seen_at.desc()).all()
 
     current_sid = request.session.get("sid")
-    blocked_count = sum(1 for i in incidents if i.action_taken == "blocked")
+    dashboard = security_dashboard_stats(db, user.id)
+    blocked_count = dashboard["total_blocked"]
 
     return {
         "encryption_key_epoch": (s.encryption_key_epoch if s else 1) or 1,
@@ -1488,6 +1499,8 @@ def get_security_overview(request: Request, user: User = Depends(get_current_use
         "session_timeout_minutes": (s.session_timeout_minutes if s else 120) or 120,
         "audit_chain": chain_status,
         "blocked_threats_count": blocked_count,
+        "dashboard": dashboard,
+        "login_activity": login_activity(db, user.id),
         "incidents": [
             {
                 "id": inc.id,
@@ -1572,6 +1585,76 @@ def run_security_guard_simulation(
         "indicators": report.indicators,
         "sanitized_body": report.sanitized_body,
     }
+
+
+@router.post("/security/checker/text")
+def check_suspicious_text(
+    req: ThreatCheckTextRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Phishing/link checker: inspects pasted text, stores nothing of it."""
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Paste an email or link to check.")
+    if len(text) > 20000:
+        raise HTTPException(status_code=413, detail="Text is too long (max 20,000 characters).")
+    strict_guard = True if not user.settings or user.settings.strict_prompt_guard is None else bool(user.settings.strict_prompt_guard)
+    result = check_text_security(text, strict_mode=strict_guard)
+    record_security_event(db, user.id, "threat_checker_used", "info", {
+        "kind": "text", "verdict": result["verdict"],
+        "risk_score": result["risk_score"],
+    }, request=request)
+    return result
+
+
+@router.post("/security/checker/file")
+async def check_suspicious_file(
+    request: Request,
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """File checker: validates in memory only; never stored or executed."""
+    content_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content_bytes) > MAX_UPLOAD_BYTES:
+        result = {
+            "kind": "file", "verdict": "Blocked", "risk_score": 70,
+            "reasons": [f"File exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."],
+            "file_name": Path(file.filename or "upload").name,
+            "detected_type": "oversized", "size_bytes": len(content_bytes),
+            "sha256": "",
+        }
+    else:
+        result = check_file_security(file.filename or "upload", content_bytes,
+                                     file.content_type or "")
+    record_security_event(db, user.id, "threat_checker_used", "info", {
+        "kind": "file", "verdict": result["verdict"],
+        "risk_score": result["risk_score"],
+    }, request=request)
+    return result
+
+
+@router.get("/security/report.csv")
+def download_security_report(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """One-click CSV of the signed-in user's own security incidents."""
+    csv_text = build_security_report_csv(db, user.id)
+    record_security_event(db, user.id, "security_report_exported", "info", {},
+                          request=request)
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition":
+                'attachment; filename="scheduleagent-security-report.csv"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post("/security/settings")

@@ -455,6 +455,11 @@ def register_account(
     request.session["user_email"] = user.email
     request.session["user_name"] = user.name
     register_user_session(db, user, request)
+    record_security_event(
+        db, user.id, "auth_login", "info",
+        {"method": "email_password_register", "email": clean_email},
+        request=request,
+    )
 
     return RedirectResponse("/dashboard", status_code=status.HTTP_303_SEE_OTHER)
 

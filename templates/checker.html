@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+
+{% block title %}Phishing & File Checker - ScheduleAgent{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h2>🔍 Phishing &amp; File Checker</h2>
+        <p class="subtitle">Information Security tool — paste a suspicious email or link, or check a file.
+        Nothing you paste or upload here is stored, opened or run.</p>
+    </div>
+    <div class="page-actions">
+        <a href="/security-view" class="btn btn-outline">🛡️ Security Center</a>
+    </div>
+</div>
+
+<div class="dashboard-split" style="margin-bottom: 1.5rem;">
+    <div class="card">
+        <div class="card-header">
+            <h3 class="card-title">🎣 Check an Email or Link</h3>
+        </div>
+        <div class="form-group">
+            <textarea id="check-text" class="form-control" rows="7" maxlength="20000"
+                placeholder="Paste the suspicious email text or link here..."></textarea>
+        </div>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+            <button class="btn btn-primary" onclick="checkText()">🛡️ Check Text</button>
+            <button class="btn btn-outline" onclick="loadSample()">Load Phishing Sample</button>
+        </div>
+        <div id="text-result" style="display: none; margin-top: 1rem;"></div>
+    </div>
+
+    <div class="card">
+        <div class="card-header">
+            <h3 class="card-title">🦠 Check a File</h3>
+        </div>
+        <p class="text-secondary" style="font-size: 0.9rem;">
+            The file is inspected in memory only — type, magic bytes, macros and
+            SHA-256 fingerprint. It is never saved or executed. Max 10 MB.
+        </p>
+        <div class="form-group">
+            <input type="file" id="check-file" class="form-control">
+        </div>
+        <button class="btn btn-primary" onclick="checkFile()">🛡️ Check File</button>
+        <div id="file-result" style="display: none; margin-top: 1rem;"></div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header">
+        <h3 class="card-title">📏 How to Read the Verdict</h3>
+    </div>
+    <p style="margin: 0.25rem 0;"><span class="badge badge-success">Safe</span>
+        No phishing, prompt-injection or malware signs found.</p>
+    <p style="margin: 0.25rem 0;"><span class="badge badge-warning">Suspicious</span>
+        Some warning signs — do not click links or share codes until you verify the sender.</p>
+    <p style="margin: 0.25rem 0;"><span class="badge badge-danger">Blocked</span>
+        Strong attack signs. In your inbox, ScheduleAgent blocks this automatically.</p>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function verdictBadge(verdict) {
+    if (verdict === 'Blocked') return 'badge-danger';
+    if (verdict === 'Suspicious') return 'badge-warning';
+    return 'badge-success';
+}
+
+function renderResult(box, data) {
+    box.style.display = 'block';
+    box.textContent = '';
+    box.style.padding = '0.9rem';
+    box.style.borderRadius = '8px';
+    box.style.background = 'var(--bg-secondary)';
+
+    const head = document.createElement('div');
+    head.style.display = 'flex';
+    head.style.gap = '0.6rem';
+    head.style.alignItems = 'center';
+    head.style.flexWrap = 'wrap';
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + verdictBadge(data.verdict);
+    badge.textContent = data.verdict.toUpperCase();
+    badge.style.fontSize = '1rem';
+    head.appendChild(badge);
+    const risk = document.createElement('strong');
+    risk.textContent = 'Risk score: ' + data.risk_score + '/100';
+    head.appendChild(risk);
+    box.appendChild(head);
+
+    const barOuter = document.createElement('div');
+    barOuter.style.cssText = 'height:10px;border-radius:6px;background:var(--border-color);margin:0.6rem 0;overflow:hidden;';
+    const bar = document.createElement('div');
+    const colour = data.verdict === 'Blocked' ? 'var(--danger)'
+        : (data.verdict === 'Suspicious' ? '#d97706' : 'var(--success)');
+    bar.style.cssText = 'height:100%;width:' + Math.max(2, data.risk_score) + '%;background:' + colour + ';';
+    barOuter.appendChild(bar);
+    box.appendChild(barOuter);
+
+    const list = document.createElement('ul');
+    list.style.margin = '0.3rem 0 0.3rem 1.1rem';
+    (data.reasons || []).forEach(function (reason) {
+        const li = document.createElement('li');
+        li.textContent = reason;
+        list.appendChild(li);
+    });
+    box.appendChild(list);
+
+    if (data.kind === 'file') {
+        const meta = document.createElement('div');
+        meta.style.cssText = 'font-size:0.85rem;margin-top:0.5rem;word-break:break-all;';
+        meta.textContent = 'File: ' + data.file_name + ' | Type: ' + data.detected_type
+            + ' | Size: ' + data.size_bytes + ' bytes'
+            + (data.sha256 ? ' | SHA-256: ' + data.sha256 : '');
+        box.appendChild(meta);
+    }
+    if (data.masked_preview) {
+        const prev = document.createElement('div');
+        prev.style.cssText = 'font-size:0.85rem;margin-top:0.5rem;white-space:pre-wrap;word-break:break-word;';
+        prev.textContent = 'Checked text (codes masked): ' + data.masked_preview;
+        box.appendChild(prev);
+    }
+}
+
+function loadSample() {
+    document.getElementById('check-text').value =
+        'URGENT: Your account has been suspended. Verify your password immediately '
+        + 'at http://192.168.1.99/login.exe and share your OTP with our team.';
+}
+
+async function checkText() {
+    const text = document.getElementById('check-text').value.trim();
+    if (!text) { showToast('Paste an email or link first.', 'error'); return; }
+    const resp = await fetch('/api/security/checker/text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text })
+    });
+    const data = await resp.json();
+    if (!resp.ok) { showToast(data.detail || 'Check failed', 'error'); return; }
+    renderResult(document.getElementById('text-result'), data);
+}
+
+async function checkFile() {
+    const input = document.getElementById('check-file');
+    if (!input.files.length) { showToast('Choose a file first.', 'error'); return; }
+    const fd = new FormData();
+    fd.append('file', input.files[0]);
+    const resp = await fetch('/api/security/checker/file', { method: 'POST', body: fd });
+    const data = await resp.json();
+    if (!resp.ok) { showToast(data.detail || 'Check failed', 'error'); return; }
+    renderResult(document.getElementById('file-result'), data);
+}
+</script>
+{% endblock %}

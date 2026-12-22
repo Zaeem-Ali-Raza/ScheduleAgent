@@ -1590,3 +1590,13 @@ h1, h2, h3 { letter-spacing: -0.02em; }
     .stat-card, .timeline-item { transition: none; }
     .stat-card:hover, .timeline-item:hover { transform: none; }
 }
+
+/* Information Security dashboard / checker */
+.badge-danger { background-color: var(--danger-light); color: var(--danger); }
+.badge-warning { background-color: var(--warning-light); color: var(--warning); }
+.sec-bar-row { display: flex; align-items: center; gap: 0.75rem; margin: 0.55rem 0; }
+.sec-bar-label { flex: 0 0 230px; font-size: 0.9rem; }
+.sec-bar-track { flex: 1; height: 16px; border-radius: 8px; background: var(--bg-secondary); overflow: hidden; }
+.sec-bar-fill { height: 100%; min-width: 0; border-radius: 8px; background: var(--danger); }
+.sec-bar-count { flex: 0 0 3rem; text-align: right; font-weight: 700; }
+@media (max-width: 640px) { .sec-bar-label { flex-basis: 150px; font-size: 0.82rem; } }

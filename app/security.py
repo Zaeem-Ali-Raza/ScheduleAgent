@@ -1345,3 +1345,231 @@ def send_password_reset_email(db: Session, user: User) -> bool:
         "will not change.\n"
     )
     return mailer.send_email(user.email, "Reset your ScheduleAgent password", body)
+
+
+# =============================================================================
+# 10. SECURITY DASHBOARD, THREAT CHECKER, REPORT EXPORT & LOGIN ACTIVITY
+# =============================================================================
+# Visible Information-Security surfaces for the Security Center. Everything
+# here is scoped to one user id; checker input is inspected in memory only
+# and is never stored or executed.
+
+MALICIOUS_FILE_THREAT_TYPES = {
+    "dangerous_extension", "malware_pdf", "magic_mismatch", "macro_workbook",
+    "zip_bomb", "zip_traversal", "malicious_upload", "malicious_attachment",
+    "unsupported_type", "invalid_filename", "empty_file", "size_limit",
+}
+LOGIN_EVENT_TYPES = (
+    "auth_login", "auth_login_failed", "auth_account_locked",
+    "auth_login_locked", "auth_login_blocked_unverified",
+)
+_LOGIN_LABELS = {
+    "auth_login": ("Successful login", True),
+    "auth_login_failed": ("Failed login attempt", False),
+    "auth_account_locked": ("Account locked (too many failures)", False),
+    "auth_login_locked": ("Login blocked while locked", False),
+    "auth_login_blocked_unverified": ("Login blocked (email not verified)", False),
+}
+
+
+def mask_ip_address(ip: Optional[str]) -> str:
+    """Partially mask an IP for display: 203.0.113.7 -> 203.0.*.*"""
+    text = (ip or "").strip()
+    if not text or text in ("internal", "unknown"):
+        return text or "unknown"
+    if ":" in text:  # IPv6: keep first two groups only
+        parts = text.split(":")
+        return ":".join(parts[:2]) + ":*:*:*:*"
+    parts = text.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return f"{parts[0]}.{parts[1]}.*.*"
+    return "masked"
+
+
+def security_dashboard_stats(db: Session, user_id: int) -> Dict[str, Any]:
+    """Per-user threat counts for the Security Dashboard cards + bar chart."""
+    incidents = db.query(SecurityIncident).filter(
+        SecurityIncident.user_id == user_id
+    ).all()
+    login_rows = db.query(SecurityAuditLog).filter(
+        SecurityAuditLog.user_id == user_id,
+        SecurityAuditLog.event_type.in_(
+            ["auth_login_failed", "auth_account_locked", "auth_login_locked"]),
+    ).count()
+
+    def count(predicate) -> int:
+        return sum(1 for i in incidents if predicate(i))
+
+    categories = [
+        ("🎣", "Phishing blocked",
+         count(lambda i: i.threat_type in ("phishing", "spoofing"))),
+        ("🧠", "Prompt injection blocked",
+         count(lambda i: i.threat_type == "prompt_injection")),
+        ("📭", "Spam rejected",
+         count(lambda i: i.threat_type == "spam_or_irrelevant")),
+        ("🔢", "OTP / code emails rejected",
+         count(lambda i: i.threat_type == "verification_code")),
+        ("🦠", "Malicious files blocked",
+         count(lambda i: i.source_type == "upload"
+               or i.threat_type in MALICIOUS_FILE_THREAT_TYPES)),
+        ("🔐", "Failed logins / lockouts", login_rows),
+    ]
+    max_count = max([c for _, _, c in categories] + [0])
+    bars = [
+        {
+            "icon": icon, "label": label, "count": c,
+            "percent": round(c * 100 / max_count) if max_count else 0,
+        }
+        for icon, label, c in categories
+    ]
+    risks = [i.risk_score or 0 for i in incidents]
+    return {
+        "phishing_blocked": categories[0][2],
+        "prompt_injection_blocked": categories[1][2],
+        "spam_rejected": categories[2][2],
+        "otp_rejected": categories[3][2],
+        "malicious_files_blocked": categories[4][2],
+        "failed_logins_lockouts": login_rows,
+        "total_incidents": len(incidents),
+        "total_blocked": count(
+            lambda i: i.action_taken in ("blocked", "rejected", "quarantined")),
+        "highest_risk": max(risks) if risks else 0,
+        "average_risk": round(sum(risks) / len(risks)) if risks else 0,
+        "bars": bars,
+    }
+
+
+def login_activity(db: Session, user_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+    """Recent login successes/failures/lockouts for one user (IP masked)."""
+    rows = db.query(SecurityAuditLog).filter(
+        SecurityAuditLog.user_id == user_id,
+        SecurityAuditLog.event_type.in_(LOGIN_EVENT_TYPES),
+    ).order_by(SecurityAuditLog.id.desc()).limit(limit).all()
+    activity = []
+    for row in rows:
+        label, success = _LOGIN_LABELS.get(row.event_type, (row.event_type, False))
+        method = ""
+        try:
+            method = (json.loads(row.details_json) or {}).get("method", "") \
+                if row.details_json else ""
+        except Exception:
+            method = ""
+        activity.append({
+            "label": label,
+            "success": success,
+            "method": method,
+            "time": row.created_at.strftime("%Y-%m-%d %H:%M") if row.created_at else "",
+            "ip_masked": mask_ip_address(row.ip_address),
+            "device": _summarize_user_agent(row.user_agent or ""),
+        })
+    return activity
+
+
+def _csv_safe_cell(value: Any) -> str:
+    """Mask secrets/codes and neutralise spreadsheet formula injection."""
+    text = mask_sensitive_text("" if value is None else str(value))
+    if text.lstrip()[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        text = "'" + text
+    return text
+
+
+def build_security_report_csv(db: Session, user_id: int, limit: int = 1000) -> str:
+    """CSV of one user's security incidents. No tokens/secrets; OTP masked."""
+    import csv as _csv
+
+    incidents = db.query(SecurityIncident).filter(
+        SecurityIncident.user_id == user_id
+    ).order_by(SecurityIncident.created_at.desc()).limit(limit).all()
+    buf = io.StringIO()
+    writer = _csv.writer(buf)
+    writer.writerow(["date_utc", "threat_type", "source", "risk_score",
+                     "severity", "action_taken", "reason"])
+    for inc in incidents:
+        try:
+            indicators = json.loads(inc.indicators_json) if inc.indicators_json else []
+        except Exception:
+            indicators = []
+        writer.writerow([
+            inc.created_at.strftime("%Y-%m-%d %H:%M:%S") if inc.created_at else "",
+            _csv_safe_cell(inc.threat_type),
+            _csv_safe_cell(inc.source_type),
+            inc.risk_score or 0,
+            _csv_safe_cell(inc.severity),
+            _csv_safe_cell(inc.action_taken),
+            _csv_safe_cell("; ".join(_csv_safe_cell(x) for x in indicators)),
+        ])
+    return buf.getvalue()
+
+
+_CHECKER_EXTRA_PATTERNS = [
+    (r"\b(bit\.ly|tinyurl\.com|t\.co|rb\.gy|cutt\.ly)\b",
+     "Shortened link hides the real destination", 25),
+    (r"https?://[^\s/]+\.(xyz|top|click|zip|mov|tk|ml|ga|cf)\b",
+     "Link uses a high-abuse domain ending", 25),
+    (r"(share|send|enter|tell|give)\s+(me\s+)?(your\s+)?(otp|verification code|one[- ]time code|pin|password)\b",
+     "Asks you to share a code, PIN or password", 40),
+    (r"\b(urgent|immediately|within\s+\d+\s*(hours?|minutes?)|last chance|act now)\b",
+     "Creates false urgency to rush you", 15),
+]
+
+
+def check_text_security(text: str, strict_mode: bool = True) -> Dict[str, Any]:
+    """Verdict for pasted email/link text. Inspected only; never stored."""
+    report = scan_email_security(
+        subject="", sender="", body_text=text or "", strict_mode=strict_mode)
+    indicators = list(report.indicators)
+    score = report.risk_score
+    for pattern, label, points in _CHECKER_EXTRA_PATTERNS:
+        if re.search(pattern, text or "", flags=re.IGNORECASE):
+            indicators.append(label)
+            score += points
+    if re.search(r"\b(verification code|security code|otp|one[- ]time code)\b",
+                 text or "", flags=re.IGNORECASE) and not any(
+                     "share a code" in i for i in indicators):
+        indicators.append(
+            "Contains a one-time code - never share it with anyone")
+        score += 30
+    score = min(100, score)
+    threshold = 65 if strict_mode else 80
+    if score >= threshold:
+        verdict = "Blocked"
+    elif score >= 25 or indicators:
+        verdict = "Suspicious"
+    else:
+        verdict = "Safe"
+    if not indicators:
+        indicators = ["No phishing, prompt-injection or spoofing signs found."]
+    return {
+        "kind": "text",
+        "verdict": verdict,
+        "risk_score": score,
+        "reasons": indicators,
+        "masked_preview": mask_sensitive_text((text or "")[:500]),
+    }
+
+
+def check_file_security(filename: str, content_bytes: bytes,
+                        content_type: str = "") -> Dict[str, Any]:
+    """Verdict for an uploaded file. Bytes are inspected, never stored/run."""
+    val = validate_uploaded_file(filename or "upload", content_bytes or b"",
+                                 content_type or "")
+    if val.valid:
+        verdict, score = "Safe", 5
+        reasons = [val.reason,
+                   "Only PDF, image and macro-free Excel files are accepted."]
+    else:
+        verdict = "Blocked"
+        score = 90 if val.threat_type in (
+            "dangerous_extension", "malware_pdf", "macro_workbook",
+            "zip_bomb") else 70
+        reasons = [val.reason]
+    return {
+        "kind": "file",
+        "verdict": verdict,
+        "risk_score": score,
+        "reasons": reasons,
+        "file_name": val.safe_filename,
+        "detected_type": val.detected_type,
+        "size_bytes": len(content_bytes or b""),
+        "sha256": hashlib.sha256(content_bytes or b"").hexdigest(),
+    }

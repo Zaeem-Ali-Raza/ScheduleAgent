@@ -9,10 +9,54 @@
         <p class="subtitle">Zero-Trust Encryption, Threat Detection, 2FA/PIN Access Control & Tamper-Evident Audit Ledger</p>
     </div>
     <div class="page-actions">
+        <a href="/security-checker" class="btn btn-outline">🔍 Phishing &amp; File Checker</a>
+        <a href="/api/security/report.csv" class="btn btn-outline">⬇️ Export Security Report (CSV)</a>
         <button class="btn btn-primary" onclick="verifyAuditChain()">
             <span>🔍 Verify Audit Chain</span>
         </button>
     </div>
+</div>
+
+<!-- Security Dashboard: threat summary -->
+<div class="card" style="margin-bottom: 1.5rem;">
+    <div class="card-header">
+        <h3 class="card-title">📊 Security Dashboard — Threats Stopped For Your Account</h3>
+        <span class="badge badge-danger">{{ dashboard.total_blocked }} blocked / rejected</span>
+    </div>
+    <div class="grid-cols-4" style="margin-bottom: 1rem;">
+        <div class="stat-card">
+            <div class="stat-icon" style="background-color: var(--danger-light); color: var(--danger);">🎣</div>
+            <div><div class="stat-value">{{ dashboard.phishing_blocked }}</div>
+            <div class="stat-label">Phishing Blocked</div></div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-icon" style="background-color: var(--warning-light); color: var(--warning);">📭</div>
+            <div><div class="stat-value">{{ dashboard.spam_rejected + dashboard.otp_rejected }}</div>
+            <div class="stat-label">Spam + OTP Rejected</div></div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-icon" style="background-color: var(--danger-light); color: var(--danger);">🦠</div>
+            <div><div class="stat-value">{{ dashboard.malicious_files_blocked }}</div>
+            <div class="stat-label">Malicious Files Blocked</div></div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-icon" style="background-color: var(--purple-light); color: var(--purple);">⚠️</div>
+            <div><div class="stat-value">{{ dashboard.highest_risk }}/100</div>
+            <div class="stat-label">Highest Risk (avg {{ dashboard.average_risk }})</div></div>
+        </div>
+    </div>
+    {% for bar in dashboard.bars %}
+    <div class="sec-bar-row">
+        <div class="sec-bar-label">{{ bar.icon }} {{ bar.label }}</div>
+        <div class="sec-bar-track"><div class="sec-bar-fill" style="width: {{ bar.percent }}%;"></div></div>
+        <div class="sec-bar-count">{{ bar.count }}</div>
+    </div>
+    {% endfor %}
+    {% if dashboard.total_incidents == 0 %}
+    <p class="text-secondary" style="font-size: 0.9rem; margin-top: 0.75rem;">
+        No threats recorded yet for your account. Try the
+        <a href="/security-checker">Phishing &amp; File Checker</a> to see the guard in action.</p>
+    {% endif %}
 </div>
 
 <!-- Top Security Posture Cards -->
@@ -225,10 +269,41 @@
     </div>
 </div>
 
+<!-- Login Activity -->
+<div class="card" style="margin-bottom: 1.5rem;">
+    <div class="card-header">
+        <h3 class="card-title">🕘 Login Activity</h3>
+        <span class="badge badge-medium">{{ dashboard.failed_logins_lockouts }} failed / locked</span>
+    </div>
+    {% if login_activity %}
+    <div class="table-container">
+        <table class="data-table">
+            <thead>
+                <tr><th>Time (UTC)</th><th>Event</th><th>Device</th><th>IP (masked)</th><th>Result</th></tr>
+            </thead>
+            <tbody>
+                {% for entry in login_activity %}
+                <tr>
+                    <td><code>{{ entry.time }}</code></td>
+                    <td>{{ entry.label }}{% if entry.method %} <small>({{ entry.method }})</small>{% endif %}</td>
+                    <td>{{ entry.device }}</td>
+                    <td><code>{{ entry.ip_masked }}</code></td>
+                    <td>{% if entry.success %}<span class="badge badge-success">Success</span>{% else %}<span class="badge badge-danger">Blocked / Failed</span>{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="empty-state"><p>No login activity recorded yet.</p></div>
+    {% endif %}
+</div>
+
 <!-- Security Incidents -->
 <div class="card" style="margin-bottom: 1.5rem;">
     <div class="card-header">
         <h3 class="card-title">🚨 Blocked, Flagged & Rejected Security Incidents</h3>
+        <a href="/api/security/report.csv" class="btn btn-sm btn-outline">⬇️ Download CSV Report</a>
     </div>
     {% if incidents %}
     <div class="table-container">
